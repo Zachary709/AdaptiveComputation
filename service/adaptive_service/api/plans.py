@@ -149,7 +149,7 @@ def _plan_summary(record: Mapping[str, Any], request: Request) -> Dict[str, Any]
     }
 
 
-def _plan_conflicts(
+async def _plan_conflicts(
     devices: List[Mapping[str, Any]], request: Request, target: str
 ) -> List[Dict[str, Any]]:
     if not devices:
@@ -158,18 +158,10 @@ def _plan_conflicts(
     if not nodes:
         raise HTTPException(status_code=503, detail="no inventory snapshot yet")
     settings = request.app.state.settings
-    allocations: Dict[Any, str] = {}
-    for item in request.app.state.db.list_allocations():
-        if item.get("expires_at") and _expired(str(item.get("expires_at"))):
-            continue
-        try:
-            key = (str(item.get("alias") or ""), int(item.get("gpu_index")))
-        except (TypeError, ValueError):
-            continue
-        allocations[key] = str(item.get("target") or "")
-
     conflicts: List[Dict[str, Any]] = []
-    states: Dict[str, Optional[Dict[int, str]]] = {}
+    states: Dict[str, Dict[int, str]] = {}
+    state_errors: Dict[str, str] = {}
+    checked = []
     for device in devices:
         alias = str(device.get("alias") or "")
         try:
@@ -194,40 +186,50 @@ def _plan_conflicts(
             )
             continue
 
-        if alias not in states:
+        checked.append((alias, index))
+        if alias not in states and alias not in state_errors:
             try:
-                payload = request.app.state.nvitop.states(
-                    alias,
+                payload = await request.app.state.nvitop.gpu_states(
+                    node,
                     window_s=settings.gpu_idle_window_s,
                     max_memory_mib=settings.gpu_idle_max_memory_mib,
                 )
-            except RuntimeError as exc:
-                states[alias] = None
-                conflicts.append(
-                    {
-                        "alias": alias,
-                        "gpu_index": index,
-                        "reason": "state_unavailable",
-                        "detail": str(exc),
-                    }
-                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                state_errors[alias] = str(exc)
             else:
                 states[alias] = {
-                    int(item.get("index")): str(item.get("state"))
-                    for item in payload.get("gpus", [])
-                    if isinstance(item, Mapping)
+                    int(item["index"]): str(item["state"]) for item in payload["gpus"]
                 }
-        gpu_states = states.get(alias)
-        if gpu_states is not None and gpu_states.get(index) != "idle":
+        if alias in state_errors:
+            conflicts.append(
+                {
+                    "alias": alias,
+                    "gpu_index": index,
+                    "reason": "state_unavailable",
+                    "detail": state_errors[alias],
+                }
+            )
+        elif states[alias].get(index) != "idle":
             conflicts.append(
                 {
                     "alias": alias,
                     "gpu_index": index,
                     "reason": "occupied",
-                    "detail": f"gpu state {gpu_states.get(index) or 'unknown'}",
+                    "detail": f"gpu state {states[alias].get(index) or 'unknown'}",
                 }
             )
 
+    # 本机采样期间可能有新分配，采样完成后再读取分配记录。
+    allocations: Dict[Any, str] = {}
+    for item in request.app.state.db.list_allocations():
+        if item.get("expires_at") and _expired(str(item.get("expires_at"))):
+            continue
+        try:
+            key = (str(item.get("alias") or ""), int(item.get("gpu_index")))
+        except (TypeError, ValueError):
+            continue
+        allocations[key] = str(item.get("target") or "")
+    for alias, index in checked:
         holder = allocations.get((alias, index))
         if holder and holder not in {"*", target}:
             conflicts.append(
@@ -324,7 +326,7 @@ def get_plan(plan_id: str, request: Request) -> Dict[str, Any]:
 
 
 @router.post("/plans/{plan_id}/claim")
-def claim_plan(
+async def claim_plan(
     plan_id: str, body: PlanClaimRequest, request: Request
 ) -> Dict[str, Any]:
     record = _record(request, plan_id)
@@ -356,7 +358,9 @@ def claim_plan(
         )
     plan_body = record.get("plan") if isinstance(record.get("plan"), Mapping) else {}
     scope = str(plan_body.get("scope") or "static")
-    conflicts = _plan_conflicts(devices, request, target)
+    conflicts = await _plan_conflicts(devices, request, target)
+    if _record(request, plan_id) != record:
+        raise HTTPException(status_code=409, detail={"reason": "plan_changed", "plan_id": plan_id})
     if conflicts and scope == "all":
         blocked = {
             (str(item.get("alias") or ""), item.get("gpu_index"))

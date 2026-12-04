@@ -46,6 +46,7 @@ set +e
 STORAGE_PATHS_B64=__OPENSMI_STORAGE_PATHS_B64__
 ENVIRONMENT_PATHS_B64=__OPENSMI_ENVIRONMENT_PATHS_B64__
 BENCHMARK_COMMAND_B64=__OPENSMI_BENCHMARK_COMMAND_B64__
+COLLECT_GPU=__OPENSMI_COLLECT_GPU__
 
 _b64() {
   printf '%s' "$1" | base64 2>/dev/null | tr -d '\n'
@@ -128,10 +129,11 @@ _mem_total=$(awk '/MemTotal:/ {printf "%.0f", $2*1024; exit}' /proc/meminfo 2>/d
 _mem_available=$(awk '/MemAvailable:/ {printf "%.0f", $2*1024; exit}' /proc/meminfo 2>/dev/null)
 _emit "memory|${_mem_total:-0}|${_mem_available:-0}"
 
+_gpu_indices=""
+if [ "$COLLECT_GPU" = 1 ]; then
 # GPU inventory and current compute processes.  The first query uses fields
 # supported by old and new nvidia-smi versions alike.
 _gpu_query=$(nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu,utilization.memory,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null)
-_gpu_indices=""
 if [ -n "$_gpu_query" ]; then
   while IFS=',' read -r _i _uuid _name _mt _mu _util _memutil _temp _power; do
     _i=$(_trim "$_i"); _uuid=$(_trim "$_uuid"); _name=$(_trim "$_name")
@@ -173,6 +175,7 @@ if [ -n "$_proc_query" ]; then
   done <<EOF
 $_proc_query
 EOF
+fi
 fi
 
 # Filesystem capacity.  df -P makes each filesystem one record; mount paths
@@ -325,7 +328,8 @@ def _decode_text(value: str) -> str:
 
 
 def build_remote_inventory_script(
-    *, storage_paths: Sequence[str] = (), environment_paths: Sequence[str] = (), benchmark_command: str = ""
+    *, storage_paths: Sequence[str] = (), environment_paths: Sequence[str] = (),
+    benchmark_command: str = "", collect_gpu: bool = True,
 ) -> str:
     """Return the read-only script sent to a node.
 
@@ -342,6 +346,7 @@ def build_remote_inventory_script(
         "__OPENSMI_STORAGE_PATHS_B64__": shlex.quote(encoded_lines(storage_paths)),
         "__OPENSMI_ENVIRONMENT_PATHS_B64__": shlex.quote(encoded_lines(environment_paths)),
         "__OPENSMI_BENCHMARK_COMMAND_B64__": shlex.quote(_b64_text(benchmark_command)),
+        "__OPENSMI_COLLECT_GPU__": "1" if collect_gpu else "0",
     }
     script = _REMOTE_INVENTORY_SCRIPT
     for needle, replacement in replacements.items():
@@ -761,6 +766,7 @@ async def collect_node_inventory(
     max_retries: int = 2,
     benchmark: bool = False,
     benchmark_command: str = "",
+    collect_gpu: bool = True,
 ) -> Dict[str, Any]:
     """Collect one node.  Failures become data, so other nodes still refresh."""
 
@@ -773,11 +779,13 @@ async def collect_node_inventory(
             storage_paths=list(getattr(node, "storage_paths", []) or []),
             environment_paths=list(getattr(node, "environment_paths", []) or []),
             benchmark_command=configured_benchmark,
+            collect_gpu=collect_gpu,
         )
         rc, stdout, stderr = await _run_inventory_script(node, script, timeout_s, max_retries)
         if rc != 0:
             raise SSHRunError((stderr or stdout or f"remote inventory exited {rc}").strip())
         doc = parse_inventory_output(node, stdout)
+        doc["gpu_observed_at"] = doc["observed_at"] if collect_gpu else None
         if stderr.strip():
             doc.setdefault("warnings", []).append(stderr.strip()[:1000])
     except Exception as exc:
@@ -804,6 +812,14 @@ def node_channel(node: NodeConfig) -> str:
     if node.alias.endswith("-frp"):
         return "frp"
     return "direct"
+
+
+def _document_aliases(node: Mapping[str, Any]) -> set:
+    aliases = {str(node.get("alias") or "")}
+    connection = node.get("connection") or {}
+    aliases.add(str(connection.get("alias") or ""))
+    aliases.update(str(item.get("alias") or "") for item in node.get("candidates") or [])
+    return aliases - {""}
 
 
 def _canonical_alias(items: Sequence[Tuple[NodeConfig, Dict[str, Any]]]) -> str:
@@ -960,10 +976,15 @@ async def collect_inventory(
     known_aliases: Optional[Mapping[str, str]] = None,
     known_macs: Optional[Mapping[str, str]] = None,
     work_aliases: Optional[set] = None,
+    collect_gpu: bool = True,
 ) -> Dict[str, Any]:
     """Collect all nodes concurrently and return the complete local document."""
 
     nodes = [node for node in nodes if node.alias not in _IGNORED_ALIASES]
+    previous_by_alias = {
+        alias: item for item in (previous or {}).get("nodes", [])
+        for alias in _document_aliases(item)
+    }
     limit = max(1, min(int(max_concurrency or 1), max(1, len(nodes))))
     semaphore = asyncio.Semaphore(limit)
 
@@ -975,6 +996,7 @@ async def collect_inventory(
                 max_retries=max_retries,
                 benchmark=benchmark,
                 benchmark_command=benchmark_command,
+                collect_gpu=collect_gpu,
             )
 
     fresh = list(await asyncio.gather(*(one(node) for node in nodes)))
@@ -988,10 +1010,18 @@ async def collect_inventory(
     }
     merged: List[Dict[str, Any]] = []
     for node in device_docs:
+        old = old_nodes.get(str(node.get("alias")))
         if node.get("reachable"):
+            if not collect_gpu:
+                old = old or previous_by_alias.get((node.get("connection") or {}).get("alias"))
+                if old and not (node.get("mac") and old.get("mac") and node["mac"] != old["mac"]):
+                    node["hardware"]["gpu"] = (old.get("hardware") or {}).get("gpu", node["hardware"]["gpu"])
+                    for field in ("driver_version", "cuda_version"):
+                        node["software"][field] = (old.get("software") or {}).get(field)
+                    node["availability"]["gpu_indices"] = node["hardware"]["gpu"].get("available_indices", [])
+                    node["gpu_observed_at"] = old.get("gpu_observed_at", old.get("last_successful_at") or old.get("observed_at"))
             merged.append(node)
             continue
-        old = old_nodes.get(str(node.get("alias")))
         if old and old.get("hardware"):
             # Do not present stale data as free.  Keeping the last successful
             # hardware description makes the document useful for diagnosis,
@@ -1000,6 +1030,7 @@ async def collect_inventory(
             preserved["hardware"] = old.get("hardware", preserved["hardware"])
             preserved["software"] = old.get("software", preserved["software"])
             preserved["last_successful_at"] = old.get("last_successful_at") or old.get("observed_at")
+            preserved["gpu_observed_at"] = old.get("gpu_observed_at", preserved["last_successful_at"])
             preserved["stale"] = True
             preserved["availability"] = {"gpu_indices": [], "storage_paths": []}
             merged.append(preserved)
@@ -1014,7 +1045,7 @@ async def collect_inventory(
             "host": socket.gethostname(),
             "ssh_config": str(Path(ssh_config).expanduser()) if ssh_config else None,
             "benchmark_enabled": bool(
-                benchmark
+                collect_gpu and benchmark
                 and (
                     bool(benchmark_command)
                     or any(str(getattr(node, "benchmark_command", "") or "") for node in nodes)

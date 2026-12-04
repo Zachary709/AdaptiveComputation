@@ -274,9 +274,11 @@ reads `server` from `local.json`. Do not use a public address or plain HTTP.
 
    The planner reads each GPU's state from the service. The service reports
    `idle` only when every nvitop sample in the last 30 seconds used at most
-   1 GiB of GPU memory, and `occupied` otherwise; graphical processes such as
-   Xorg do not make a GPU busy. Planning fails when the service cannot return a
-   state. Use `--gpu-state snapshot` only for offline review, which falls back
+   1 GiB of GPU memory, and `occupied` otherwise. For the service host, each
+   state request takes a fresh sample; a single sample in that window does not
+   establish continuous idleness. A graphics process does not count as busy
+   by itself. Planning fails when the service cannot return a state.
+   Use `--gpu-state snapshot` only for offline review, which falls back
    to the snapshot's process fields. `--inspect` prints each candidate node's
    registered paths and the top-level data and model directories. Use
    `"$SKILL_DIR/scripts/adaptive-runner" gpu --node ALIAS` to inspect live

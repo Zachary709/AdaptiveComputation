@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -99,7 +99,7 @@ def create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         collector.start_scheduler()
         if auto_refresh_on_start and database.latest_snapshot() is None:
-            collector.start_refresh(actor="service")
+            collector.start_refresh(actor="service", collect_gpu=False)
         await app.state.nvitop.start(database)
         try:
             yield
@@ -142,8 +142,8 @@ def create_app(
         }
 
     @app.get("/nvitop/{alias}", response_class=HTMLResponse)
-    def nvitop_view(alias: str) -> HTMLResponse:
-        return HTMLResponse(nvitop.nvitop_page(alias))
+    def nvitop_view(alias: str, request: Request) -> HTMLResponse:
+        return HTMLResponse(nvitop.nvitop_page(alias, request), headers={"Cache-Control": "no-store"})
 
     if STATIC_ROOT.is_dir() and (STATIC_ROOT / "index.html").is_file():
         app.mount("/assets", StaticFiles(directory=str(STATIC_ROOT / "assets")), name="assets")

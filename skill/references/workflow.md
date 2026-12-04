@@ -93,7 +93,9 @@ below is an offline review tool, and its output is never executed.
 `plan` records the snapshot id and generation time. GPU placement reads each
 GPU's `idle` or `occupied` state from the service; the service calls a GPU idle
 only when every nvitop sample in the last 30 seconds stayed at or below 1 GiB
-of used memory. Planning fails when that state is unavailable. Use
+of used memory. For the service host, each state request takes one fresh
+sample and uses any other explicitly collected samples in the window.
+Planning fails when that state is unavailable. Use
 `--gpu-state snapshot` only for offline review. `run` rechecks the
 same service state and verifies that each planned node and GPU is still
 present, reachable, idle, and not reserved by another user. A new snapshot id

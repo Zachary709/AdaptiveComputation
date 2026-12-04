@@ -4,8 +4,10 @@ import asyncio
 import getpass
 import logging
 import os
+import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
@@ -24,6 +26,11 @@ from .probe import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _next_gpu_inventory(now: datetime) -> datetime:
+    scheduled = now.replace(hour=3, minute=0, second=0, microsecond=0)
+    return scheduled if now < scheduled else scheduled + timedelta(days=1)
 
 
 def _csv_env(name: str) -> List[str]:
@@ -136,6 +143,7 @@ class InventoryCollector:
         self._refresh_tasks: set = set()
         self._lock: Optional[asyncio.Lock] = None
         self._scheduler: Optional[asyncio.Task] = None
+        self._gpu_scheduler: Optional[asyncio.Task] = None
         self._stopping = False
 
     def _get_lock(self) -> asyncio.Lock:
@@ -172,7 +180,7 @@ class InventoryCollector:
                 result[node.alias] = node
         return result
 
-    def start_refresh(self, actor: str = "service") -> Dict[str, Any]:
+    def start_refresh(self, actor: str = "service", *, collect_gpu: bool = True) -> Dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         job = {
             "id": job_id,
@@ -185,15 +193,19 @@ class InventoryCollector:
             "actor": actor,
         }
         self._jobs[job_id] = job
-        task = asyncio.create_task(self._run_refresh(job))
+        task = asyncio.create_task(self._run_refresh(job, collect_gpu=collect_gpu))
         self._refresh_tasks.add(task)
         task.add_done_callback(self._refresh_tasks.discard)
         return dict(job)
 
-    async def _run_refresh(self, job: Dict[str, Any]) -> None:
+    async def _run_refresh(self, job: Dict[str, Any], *, collect_gpu: bool) -> None:
         try:
             async with self._get_lock():
-                snapshot = await self.refresh(actor=str(job.get("actor") or "service"))
+                actor = str(job.get("actor") or "service")
+                if collect_gpu:
+                    snapshot = await self.refresh(actor=actor)
+                else:
+                    snapshot = await self.refresh(actor=actor, collect_gpu=False)
             job["status"] = "succeeded"
             job["snapshot_id"] = snapshot.get("snapshot_id")
         except Exception as exc:
@@ -206,7 +218,7 @@ class InventoryCollector:
         job = self._jobs.get(str(job_id))
         return dict(job) if job is not None else None
 
-    async def refresh(self, actor: str = "service") -> Dict[str, Any]:
+    async def refresh(self, actor: str = "service", *, collect_gpu: bool = True) -> Dict[str, Any]:
         nodes = self._nodes()
         previous = self.db.latest_snapshot()
         known_aliases: Dict[str, str] = {}
@@ -238,6 +250,7 @@ class InventoryCollector:
             known_aliases=known_aliases,
             known_macs=known_macs,
             work_aliases=work_aliases,
+            collect_gpu=collect_gpu,
         )
         self.db.sync_nodes(document.get("nodes", []))
         records = self.db.list_environments()
@@ -262,6 +275,7 @@ class InventoryCollector:
                 "snapshot_id": saved["snapshot_id"],
                 "inserted": saved["inserted"],
                 "node_count": len(payload["nodes"]),
+                "collect_gpu": collect_gpu,
             },
         )
         return {"snapshot_id": saved["snapshot_id"], "inserted": saved["inserted"]}
@@ -354,6 +368,7 @@ class InventoryCollector:
         observed = await collect_node_inventory(
             node,
             timeout_s=self.settings.timeout_s,
+            collect_gpu=False,
         )
         if not observed.get("reachable"):
             return {"alias": alias, "status": "pending", "reason": "node is unreachable"}
@@ -372,6 +387,7 @@ class InventoryCollector:
         if self.settings.interval_s <= 0 or self._scheduler is not None:
             return
         self._scheduler = asyncio.create_task(self._scheduler_loop())
+        self._gpu_scheduler = asyncio.create_task(self._gpu_scheduler_loop())
 
     async def _scheduler_loop(self) -> None:
         while not self._stopping:
@@ -384,20 +400,28 @@ class InventoryCollector:
                 if lock.locked():
                     continue
                 async with lock:
-                    await self.refresh(actor="scheduler")
+                    await self.refresh(actor="scheduler", collect_gpu=False)
+                    self.db.reclaim_history_space()
             except Exception:
                 logger.exception("资源采集失败，本轮未生成新快照")
 
+    async def _gpu_scheduler_loop(self) -> None:
+        while not self._stopping:
+            # 使用服务器本地日历时间，避免按 24 小时累计运行偏差。
+            scheduled = _next_gpu_inventory(datetime.now())
+            logger.info("下次 GPU 完整采集：%s（服务器本地时间）", scheduled.isoformat(sep=" "))
+            while (delay := scheduled.timestamp() - time.time()) > 0:
+                await asyncio.sleep(delay)
+            try:
+                async with self._get_lock():
+                    await self.refresh(actor="gpu-scheduler", collect_gpu=True)
+            except Exception:
+                logger.exception("GPU 完整采集失败，本轮未生成新快照")
+
     async def stop(self) -> None:
         self._stopping = True
-        if self._scheduler is not None:
-            self._scheduler.cancel()
-            try:
-                await self._scheduler
-            except asyncio.CancelledError:
-                pass
-            self._scheduler = None
-        pending = list(self._refresh_tasks)
+        pending = [*self._refresh_tasks, *(task for task in (self._scheduler, self._gpu_scheduler) if task is not None)]
+        self._scheduler = self._gpu_scheduler = None
         for task in pending:
             task.cancel()
         if pending:

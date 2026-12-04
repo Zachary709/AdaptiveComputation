@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { api } from "../api";
+import { isLocalNode } from "../format";
 import type { NodeDocument, NvitopPayload } from "../types";
 
 export interface NvitopState {
@@ -10,12 +11,14 @@ export interface NvitopState {
 
 export function useNvitopMap(nodes: NodeDocument[]): Record<string, NvitopState> {
   const [data, setData] = useState<Record<string, NvitopState>>({});
-  const key = nodes.map((node) => node.alias).join("|");
+  const aliases = nodes.filter((node) => !isLocalNode(node)).map((node) => node.alias);
+  const key = aliases.join("|");
 
   useEffect(() => {
+    if (!key) return;
     let active = true;
     let busy = false;
-    const aliases = key ? key.split("|") : [];
+    const aliases = key.split("|");
 
     async function load(retry: boolean) {
       if (busy || aliases.length === 0) {
@@ -61,5 +64,5 @@ export function useNvitopMap(nodes: NodeDocument[]): Record<string, NvitopState>
     };
   }, [key]);
 
-  return data;
+  return Object.fromEntries(aliases.filter((alias) => alias in data).map((alias) => [alias, data[alias]]));
 }

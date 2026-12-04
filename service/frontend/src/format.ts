@@ -1,4 +1,4 @@
-import type { Disk } from "./types";
+import type { Disk, NodeDocument } from "./types";
 
 export function formatBytes(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value <= 0) {
@@ -111,6 +111,10 @@ const channelLabels: Record<string, string> = {
   direct: "直连",
   local: "本机",
 };
+
+export function isLocalNode(node: NodeDocument): boolean {
+  return node.channel === "local" || node.connection?.channel === "local";
+}
 
 export function channelLabel(channel?: string): string {
   if (!channel) {

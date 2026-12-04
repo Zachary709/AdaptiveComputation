@@ -10,6 +10,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 from adaptive_core.state import now_kst_iso
 
 
+SNAPSHOT_HISTORY_LIMIT = 500
+GPU_SERIES_LIMIT = 2000
+AUDIT_HISTORY_LIMIT = 1000
+_PRUNE_BATCH = 500
+_VACUUM_PAGES = 1000
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     alias TEXT PRIMARY KEY,
@@ -53,6 +59,7 @@ CREATE TABLE IF NOT EXISTS gpu_samples (
     memory_free_mib INTEGER,
     utilization_percent REAL,
     processes_json TEXT NOT NULL,
+    observed_at TEXT,
     PRIMARY KEY (snapshot_id, alias, gpu_index)
 );
 
@@ -170,14 +177,86 @@ def _path_row(row: Any) -> Dict[str, Any]:
     }
 
 
+def _without(record: Mapping[str, Any], *keys: str) -> Dict[str, Any]:
+    return {key: value for key, value in record.items() if key not in keys}
+
+
+def _inventory_state(node: Mapping[str, Any]) -> Dict[str, Any]:
+    state = _without(node, "observed_at", "last_successful_at", "gpu_observed_at")
+    if "hardware" in state:
+        hardware = dict(state["hardware"])
+        if "cpu" in hardware:
+            hardware["cpu"] = _without(hardware["cpu"], "observed_mhz", "load_1m")
+        if "memory" in hardware:
+            hardware["memory"] = _without(hardware["memory"], "available_bytes")
+        if "disks" in hardware:
+            hardware["disks"] = [_without(disk, "used_bytes", "available_bytes", "used_percent")
+                                 for disk in hardware["disks"]]
+        state["hardware"] = hardware
+    if "availability" in state and "storage_paths" in state["availability"]:
+        state["availability"] = {
+            **state["availability"],
+            "storage_paths": [_without(path, "available_bytes") for path in state["availability"]["storage_paths"]],
+        }
+    return state
+
+
 def content_digest(document: Mapping[str, Any]) -> str:
-    digest = hashlib.sha256()
-    nodes = [node for node in document.get("nodes", []) if isinstance(node, Mapping)]
-    for node in sorted(nodes, key=lambda item: str(item.get("alias") or "")):
-        digest.update(_dump(dict(node)).encode("utf-8"))
-    digest.update(_dump(document.get("environment_records") or []).encode("utf-8"))
-    digest.update(_dump(document.get("allocations") or []).encode("utf-8"))
-    return "sha256:" + digest.hexdigest()
+    state = _without(document, "snapshot_id", "generated_at")
+    nodes = (node for node in document.get("nodes", []) if isinstance(node, Mapping))
+    state["nodes"] = [_inventory_state(node) for node in sorted(nodes, key=lambda node: str(node.get("alias") or ""))]
+    return "sha256:" + hashlib.sha256(_dump(state).encode("utf-8")).hexdigest()
+
+
+def _gpu_devices(node: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    return (node.get("hardware") or {}).get("gpu", {}).get("devices") or []
+
+
+def _gpu_observation(node: Mapping[str, Any], previous: Mapping[str, Any], generated_at: str) -> Optional[str]:
+    if not _gpu_devices(node):
+        return None
+    if "gpu_observed_at" in node:
+        observed = node["gpu_observed_at"]
+        if observed and observed == node.get("observed_at") and observed != previous.get("gpu_observed_at"):
+            return str(observed)
+        return None
+    # 兼容未标记 GPU 采集时间的旧快照。
+    if _gpu_devices(node) != _gpu_devices(previous):
+        return str(node.get("observed_at") or generated_at)
+    return None
+
+
+def _trim_gpu_series(connection: sqlite3.Connection, alias: str) -> None:
+    connection.execute(
+        """
+        DELETE FROM gpu_samples
+        WHERE alias = ? AND (snapshot_id, gpu_index) < (
+            SELECT snapshot_id, gpu_index FROM gpu_samples WHERE alias = ?
+            ORDER BY snapshot_id DESC, gpu_index DESC LIMIT 1 OFFSET ?
+        )
+        """,
+        (alias, alias, GPU_SERIES_LIMIT - 1),
+    )
+
+
+def _trim_snapshots(connection: sqlite3.Connection) -> int:
+    return connection.execute(
+        """
+        DELETE FROM snapshots WHERE id IN (
+            SELECT id FROM snapshots WHERE id < (
+                SELECT id FROM snapshots ORDER BY id DESC LIMIT 1 OFFSET ?
+            ) ORDER BY id LIMIT ?
+        )
+        """,
+        (SNAPSHOT_HISTORY_LIMIT - 1, _PRUNE_BATCH),
+    ).rowcount
+
+
+def _trim_audit(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "DELETE FROM audit_log WHERE id < (SELECT id FROM audit_log ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        (AUDIT_HISTORY_LIMIT - 1,),
+    )
 
 
 class Database:
@@ -189,7 +268,6 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(str(self.path), timeout=30)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         try:
             yield connection
@@ -202,6 +280,9 @@ class Database:
 
     def init_schema(self) -> None:
         with self.connect() as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' LIMIT 1").fetchone():
+                connection.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(nodes)")}
             for name, ddl in (
@@ -241,6 +322,38 @@ class Database:
                 SELECT alias, 'work', path, registered_by, registered_at FROM work_paths
                 """
             )
+            gpu_columns = {row["name"] for row in connection.execute("PRAGMA table_info(gpu_samples)")}
+            if "observed_at" not in gpu_columns:
+                connection.execute("ALTER TABLE gpu_samples ADD COLUMN observed_at TEXT")
+        self._prune_legacy_history()
+
+    def _prune_legacy_history(self) -> None:
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for row in connection.execute("SELECT DISTINCT alias FROM gpu_samples").fetchall():
+                _trim_gpu_series(connection, row["alias"])
+            # 在裁剪快照之前保存旧 GPU 样本原先使用的时间。
+            connection.execute(
+                """
+                UPDATE gpu_samples SET observed_at = (
+                    SELECT generated_at FROM snapshots WHERE id = gpu_samples.snapshot_id
+                ) WHERE observed_at IS NULL
+                """
+            )
+            connection.execute("DELETE FROM gpu_samples WHERE observed_at IS NULL")
+            _trim_audit(connection)
+        with self.connect() as connection:
+            while connection.execute(
+                "DELETE FROM node_states WHERE rowid IN (SELECT rowid FROM node_states LIMIT ?)", (_PRUNE_BATCH,)
+            ).rowcount:
+                connection.commit()
+            while _trim_snapshots(connection):
+                connection.commit()
+
+    def reclaim_history_space(self) -> None:
+        with self.connect() as connection:
+            connection.execute(f"PRAGMA incremental_vacuum({_VACUUM_PAGES})").fetchall()
+            connection.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
     def sync_nodes(self, nodes: Iterable[Mapping[str, Any]]) -> None:
         now = now_kst_iso()
@@ -308,50 +421,39 @@ class Database:
         nodes = [node for node in document.get("nodes", []) if isinstance(node, Mapping)]
         digest = content_digest(document)
         generated_at = str(document.get("generated_at") or now_kst_iso())
+        payload_json = _dump(_without(document, "snapshot_id"))
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT id FROM snapshots WHERE content_hash = ?", (digest,)
+                "SELECT id, generated_at, payload_json FROM snapshots ORDER BY id DESC LIMIT 1"
             ).fetchone()
-            if row is not None:
-                snapshot_id = int(row["id"])
-                connection.execute(
-                    "UPDATE snapshots SET generated_at = ? WHERE id = ?",
-                    (generated_at, snapshot_id),
-                )
-                return {"snapshot_id": snapshot_id, "inserted": False}
-
-            payload = dict(document)
-            payload.pop("snapshot_id", None)
-            cursor = connection.execute(
-                "INSERT INTO snapshots(generated_at, content_hash, payload_json) VALUES(?, ?, ?)",
-                (generated_at, digest, _dump(payload)),
-            )
-            snapshot_id = int(cursor.lastrowid)
+            previous = json.loads(row["payload_json"]) if row else {}
+            prior_nodes = {node["alias"]: node for node in previous.get("nodes", []) if node.get("alias")}
+            observations = []
             for node in nodes:
                 alias = str(node.get("alias") or "")
-                if not alias:
-                    continue
-                connection.execute(
-                    """
-                    INSERT OR REPLACE INTO node_states(
-                        snapshot_id, alias, reachable, stale, hardware_json,
-                        software_json, errors_json, observed_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        snapshot_id,
-                        alias,
-                        1 if node.get("reachable") else 0,
-                        1 if node.get("stale") else 0,
-                        _dump(node.get("hardware") or {}),
-                        _dump(node.get("software") or {}),
-                        _dump(node.get("errors") or []),
-                        node.get("observed_at"),
-                    ),
-                )
-                hardware = node.get("hardware") if isinstance(node.get("hardware"), Mapping) else {}
-                gpu = hardware.get("gpu") if isinstance(hardware.get("gpu"), Mapping) else {}
-                for device in gpu.get("devices", []) or []:
+                if alias:
+                    observed_at = _gpu_observation(node, prior_nodes.get(alias, {}), generated_at)
+                    if observed_at:
+                        observations.append((alias, node, observed_at))
+
+            if row and digest == content_digest(previous) and not observations:
+                if row["payload_json"] != payload_json or row["generated_at"] != generated_at:
+                    connection.execute(
+                        "UPDATE snapshots SET generated_at = ?, payload_json = ? WHERE id = ?",
+                        (generated_at, payload_json, row["id"]),
+                    )
+                return {"snapshot_id": int(row["id"]), "inserted": False}
+
+            # 旧库的 content_hash 有 UNIQUE 约束；同一状态再次出现时仍需要新的快照 ID。
+            revision_hash = f"{digest}:{row['id'] if row else 0}"
+            cursor = connection.execute(
+                "INSERT INTO snapshots(generated_at, content_hash, payload_json) VALUES(?, ?, ?)",
+                (generated_at, revision_hash, payload_json),
+            )
+            snapshot_id = int(cursor.lastrowid)
+            for alias, node, observed_at in observations:
+                for device in _gpu_devices(node):
                     if not isinstance(device, Mapping):
                         continue
                     connection.execute(
@@ -359,8 +461,8 @@ class Database:
                         INSERT OR REPLACE INTO gpu_samples(
                             snapshot_id, alias, gpu_index, uuid, name,
                             memory_total_mib, memory_free_mib, utilization_percent,
-                            processes_json
-                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            processes_json, observed_at
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             snapshot_id,
@@ -372,9 +474,19 @@ class Database:
                             device.get("memory_free_mib"),
                             device.get("utilization_gpu_percent"),
                             _dump(device.get("processes") or []),
+                            observed_at,
                         ),
                     )
+                _trim_gpu_series(connection, alias)
+            _trim_snapshots(connection)
         return {"snapshot_id": snapshot_id, "inserted": True}
+
+    def latest_snapshot_revision(self) -> Optional[Dict[str, Any]]:
+        with self.connect() as connection:
+            row = connection.execute(
+                "SELECT id AS snapshot_id, generated_at FROM snapshots ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
 
     def latest_snapshot(self) -> Optional[Dict[str, Any]]:
         with self.connect() as connection:
@@ -413,20 +525,18 @@ class Database:
         with self.connect() as connection:
             rows = connection.execute(
                 """
-                SELECT s.generated_at, g.gpu_index, g.uuid, g.name,
-                       g.memory_total_mib, g.memory_free_mib,
-                       g.utilization_percent, g.processes_json
-                FROM gpu_samples g
-                JOIN snapshots s ON s.id = g.snapshot_id
-                WHERE g.alias = ?
-                ORDER BY s.id DESC
+                SELECT observed_at, gpu_index, uuid, name, memory_total_mib,
+                       memory_free_mib, utilization_percent, processes_json
+                FROM gpu_samples
+                WHERE alias = ?
+                ORDER BY snapshot_id DESC, gpu_index DESC
                 LIMIT ?
                 """,
                 (str(alias), max(1, int(limit))),
             ).fetchall()
         return [
             {
-                "generated_at": row["generated_at"],
+                "generated_at": row["observed_at"],
                 "gpu_index": int(row["gpu_index"]),
                 "uuid": row["uuid"],
                 "name": row["name"],
@@ -764,6 +874,7 @@ class Database:
                 "INSERT INTO audit_log(actor, action, target, detail_json, created_at) VALUES(?, ?, ?, ?, ?)",
                 (str(actor), str(action), str(target), _dump(dict(detail)), now_kst_iso()),
             )
+            _trim_audit(connection)
 
     def list_audit(self, limit: int = 100) -> List[Dict[str, Any]]:
         with self.connect() as connection:

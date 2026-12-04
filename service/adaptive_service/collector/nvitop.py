@@ -4,11 +4,11 @@ import asyncio
 import base64
 import json
 import re
+import shlex
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional
-import shlex
+from typing import Any, Deque, Dict, Iterable, Mapping, Optional, Set
 
 from adaptive_core.processes import RUNNER_SOURCE, run_managed
 
@@ -111,12 +111,13 @@ for device in Device.all():
                 "command": process.command(),
             }
         )
+    memory = device.memory_info()
     devices.append(
         {
             "index": device.index,
             "name": device.name(),
-            "memory_total_mib": finite(device.memory_total() / 1024**2),
-            "memory_used_mib": finite(device.memory_used() / 1024**2),
+            "memory_total_mib": finite(memory.total / 1024**2),
+            "memory_used_mib": finite(memory.used / 1024**2),
             "utilization_percent": finite(device.gpu_utilization(), 0),
             "temperature": temperature(device.temperature()),
             "power_w": power(device.power_usage()),
@@ -147,11 +148,19 @@ _JSON_COMMAND = (
 )
 
 
-def is_local(node: Dict[str, Any]) -> bool:
+def is_local(node: Mapping[str, Any]) -> bool:
     connection = node.get("connection") or {}
-    return str(node.get("channel") or "") == "local" or str(
-        connection.get("channel") or ""
-    ) == "local"
+    return node.get("channel") == "local" or connection.get("channel") == "local"
+
+
+def _pollable(node: Mapping[str, Any]) -> bool:
+    alias = str(node.get("alias") or "")
+    return (
+        not is_local(node)
+        and bool(node.get("reachable"))
+        and not node.get("stale")
+        and _ALIAS_PATTERN.fullmatch(alias) is not None
+    )
 
 
 class NvitopManager:
@@ -162,38 +171,71 @@ class NvitopManager:
         self._cache: Dict[str, Dict[str, Any]] = {}
         self._history: Dict[str, Deque[Dict[str, Any]]] = {}
         self._errors: Dict[str, str] = {}
+        self._local_cache: Dict[str, Dict[str, Any]] = {}
+        self._local_history: Dict[str, Deque[Dict[str, Any]]] = {}
+        self._local_lock: Optional[asyncio.Lock] = None
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self._nodes: Dict[str, Dict[str, Any]] = {}
         self._supervisor: Optional[asyncio.Task[None]] = None
 
-    def cached(self, alias: str) -> Optional[Dict[str, Any]]:
-        payload = self._cache.get(alias)
+    def cached(self, alias: str, *, local: bool = False) -> Optional[Dict[str, Any]]:
+        cache, histories = (
+            (self._local_cache, self._local_history) if local else (self._cache, self._history)
+        )
+        payload = cache.get(alias)
         if payload is None:
             return None
-        history = self._history.get(alias)
-        return {**payload, "samples": list(history) if history else []}
+        return {**payload, "samples": list(histories.get(alias, ()))}
+
+    def _local_query_lock(self) -> asyncio.Lock:
+        if self._local_lock is None:
+            self._local_lock = asyncio.Lock()
+        return self._local_lock
 
     def error(self, alias: str) -> Optional[str]:
         return self._errors.get(alias)
 
-    def states(
+    async def gpu_states(
         self,
-        alias: str,
+        node: Mapping[str, Any],
         *,
         window_s: int,
         max_memory_mib: int,
     ) -> Dict[str, Any]:
-        """Return ``idle`` or ``occupied`` for every GPU of a node.
+        alias = str(node["alias"])
+        if not is_local(node):
+            return self.states(alias, window_s=window_s, max_memory_mib=max_memory_mib)
+        payload = await self.sample_local(node)
+        # 只判定本次确实读到的 GPU，不使用已经消失的设备的历史样本。
+        result = self._states_from_history(
+            alias,
+            payload["samples"],
+            window_s=window_s,
+            max_memory_mib=max_memory_mib,
+            latest_indices={device["index"] for device in payload["devices"]},
+        )
+        return {**result, "sampling": "on-demand"}
 
-        A GPU is idle only when every nvitop sample inside the window uses at
-        most ``max_memory_mib``.  Before a full window exists, for example
-        right after the service starts, the most recent sample decides.
-        """
+    def states(
+        self, alias: str, *, window_s: int, max_memory_mib: int,
+    ) -> Dict[str, Any]:
         if alias in self._errors:
             raise RuntimeError(self._errors[alias])
-        history = self._history.get(alias)
-        if not history:
-            raise RuntimeError(f"{alias} has no nvitop samples")
+        return self._states_from_history(
+            alias, self._history.get(alias), window_s=window_s, max_memory_mib=max_memory_mib,
+        )
+
+    @staticmethod
+    def _states_from_history(
+        alias: str,
+        history: Optional[Iterable[Dict[str, Any]]],
+        *,
+        window_s: int,
+        max_memory_mib: int,
+        latest_indices: Optional[Set[int]] = None,
+    ) -> Dict[str, Any]:
+        if not history or (latest_indices is not None and not latest_indices):
+            raise RuntimeError(f"{alias} has no nvitop GPU samples")
         now = datetime.now().astimezone()
         cutoff = now.timestamp() - float(window_s)
         parsed = []
@@ -212,13 +254,15 @@ class NvitopManager:
             for observed, sample in parsed
             if observed.timestamp() >= cutoff
         ]
-        if not samples:
+        if not samples and latest_indices is None:
             samples = [max(parsed, key=lambda item: item[0])]
         used_by_index: Dict[int, float] = {}
         for _, sample in samples:
             try:
                 index = int(sample.get("gpu_index"))
             except (TypeError, ValueError):
+                continue
+            if latest_indices is not None and index not in latest_indices:
                 continue
             total = float(sample.get("memory_total_mib") or 0)
             free = float(sample.get("memory_free_mib") or 0)
@@ -261,33 +305,70 @@ class NvitopManager:
     async def _supervise(self, database: Any) -> None:
         while True:
             payload = database.latest_snapshot()
-            for node in (payload or {}).get("nodes") or []:
-                if node.get("reachable"):
-                    self.ensure(node)
+            online = {
+                str(node["alias"]): node for node in (payload or {}).get("nodes") or []
+                if _pollable(node)
+            }
+            removed = []
+            for alias in self._tasks.keys() - online.keys():
+                task = self._tasks.pop(alias)
+                self._nodes.pop(alias, None)
+                task.cancel()
+                removed.append(task)
+            if removed:
+                await asyncio.gather(*removed, return_exceptions=True)
+            for node in online.values():
+                self.ensure(node)
             await asyncio.sleep(_SYNC_S)
 
     def ensure(self, node: Dict[str, Any]) -> None:
-        alias = str(node.get("alias") or "")
-        if not _ALIAS_PATTERN.fullmatch(alias):
+        if not _pollable(node):
             return
+        alias = str(node["alias"])
         self._nodes[alias] = node
         current = self._tasks.get(alias)
         if current is not None and not current.done():
             return
         self._tasks[alias] = asyncio.create_task(self._loop(alias))
 
+    async def sample_local(self, node: Mapping[str, Any]) -> Dict[str, Any]:
+        alias = str(node["alias"])
+        if not is_local(node):
+            raise ValueError(f"{alias} is not a local node")
+        async with self._local_query_lock():
+            try:
+                payload = await self._fetch(node)
+                for device in payload["devices"]:
+                    total = device["memory_total_mib"]
+                    used = device["memory_used_mib"]
+                    if total <= 0 or not 0 <= used <= total:
+                        raise RuntimeError(f"{alias} GPU{device['index']} 显存读数无效")
+            except (OSError, RuntimeError, ValueError):
+                self._local_cache.pop(alias, None)
+                raise
+            history = self._local_history.setdefault(alias, deque())
+            self._append_history(history, payload)
+            payload = {**payload, "sampling": "on-demand"}
+            self._local_cache[alias] = payload
+            return {**payload, "samples": list(history)}
+
     async def retry(self, node: Dict[str, Any]) -> Dict[str, Any]:
+        if is_local(node):
+            return await self.sample_local(node)
         alias = str(node["alias"])
         payload = await self._fetch(node)
         self._cache[alias] = payload
-        self._append_history(alias, payload)
+        self._append_history(self._history.setdefault(alias, deque()), payload)
         self._errors.pop(alias, None)
         self.ensure(node)
         return payload
 
     async def run_text(self, node: Dict[str, Any]) -> str:
         alias = str(node["alias"])
-        return await self._run(alias, _TEXT_SCRIPT, is_local(node))
+        if is_local(node):
+            async with self._local_query_lock():
+                return await self._run(alias, _TEXT_SCRIPT, True)
+        return await self._run(alias, _TEXT_SCRIPT, False)
 
     async def run_script(
         self, node: Dict[str, Any], script: str, timeout_s: float = _TIMEOUT_S
@@ -298,7 +379,7 @@ class NvitopManager:
     async def _loop(self, alias: str) -> None:
         while True:
             node = self._nodes.get(alias)
-            if node is None:
+            if node is None or not _pollable(node):
                 return
             try:
                 payload = await self._fetch(node)
@@ -307,14 +388,14 @@ class NvitopManager:
                 self._cache.pop(alias, None)
             else:
                 self._cache[alias] = payload
-                self._append_history(alias, payload)
+                self._append_history(self._history.setdefault(alias, deque()), payload)
                 self._errors.pop(alias, None)
             await asyncio.sleep(self._refresh_s)
 
-    def _append_history(self, alias: str, payload: Dict[str, Any]) -> None:
+    @staticmethod
+    def _append_history(history: Deque[Dict[str, Any]], payload: Dict[str, Any]) -> None:
         node_observed = str(payload.get("observed_at") or "")
         received = datetime.now().astimezone()
-        history = self._history.setdefault(alias, deque())
         if history and history[-1].get("node_observed_at") == node_observed:
             return
         for device in payload.get("devices") or []:
@@ -342,7 +423,7 @@ class NvitopManager:
                 break
             history.popleft()
 
-    async def _fetch(self, node: Dict[str, Any]) -> Dict[str, Any]:
+    async def _fetch(self, node: Mapping[str, Any]) -> Dict[str, Any]:
         alias = str(node["alias"])
         raw = await self._run(alias, _JSON_COMMAND, is_local(node))
         payload = json.loads(raw)

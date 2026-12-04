@@ -423,14 +423,9 @@ async def route_command_to_target(
 
         # Local node fast-path: skip SSH wrapper entirely, run directly in tmux.
         if is_local_node(node):
-            pid_file = f"/tmp/adaptive-runner-{safe_session}.pid"
             wrapper_path = os.path.join(wrapper_dir, f"tmux-{safe_session}.sh")
-            wrapper_content = (
-                "#!/usr/bin/env bash\n"
-                + "trap 'rm -f "
-                + f"{shlex.quote(pid_file)} {shlex.quote(wrapper_path)}' EXIT\n"
-                + f"echo $$ > {shlex.quote(pid_file)}; {remote_command}\n"
-            )
+            cleanup = shlex.quote(f"rm -f -- {shlex.quote(wrapper_path)}")
+            wrapper_content = f"#!/usr/bin/env bash\ntrap {cleanup} EXIT\n{remote_command}\n"
             atomic_write_text(Path(wrapper_path), wrapper_content)
             os.chmod(wrapper_path, 0o755)
 
@@ -466,17 +461,8 @@ async def route_command_to_target(
                 command=context.command,
             )
 
-        # Remote path: Wrap remote command with PID tracking:
-        # 1. Write bash PID to a known file on the remote node
-        # 2. Run the actual command
-        # 3. Clean up PID file on exit (normal or error)
-        pid_file = f"/tmp/adaptive-runner-{safe_session}.pid"
-        wrapped_command = (
-            f'echo $$ > {pid_file}; trap "rm -f {pid_file}" EXIT; {remote_command}'
-        )
-
-        # Base64 encode the remote command to avoid nested quoting issues
-        payload_b64 = base64.b64encode(wrapped_command.encode("utf-8")).decode("ascii")
+        # 使用 Base64 传递命令，避免 SSH 与 shell 的嵌套引号改变参数。
+        payload_b64 = base64.b64encode(remote_command.encode("utf-8")).decode("ascii")
 
         # Build the SSH target
         ssh_target = f"{node.user}@{node.address}"
@@ -499,7 +485,6 @@ async def route_command_to_target(
             "ssh_args": _ssh_base_cmd(node),
             "payload_b64": payload_b64,
             "command_preview": context.command[:120],
-            "remote_pid_file": pid_file,
         }
         config_path = os.path.join(wrapper_dir, f"tmux-{safe_session}.json")
         atomic_write_text(Path(config_path), _json.dumps(job_config))

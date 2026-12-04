@@ -16,14 +16,10 @@ async def events(request: Request) -> StreamingResponse:
         while True:
             if await request.is_disconnected():
                 return
-            payload = request.app.state.db.latest_snapshot()
-            snapshot_id = payload.get("snapshot_id") if payload else None
-            if snapshot_id != last:
-                last = snapshot_id
-                body = {
-                    "snapshot_id": snapshot_id,
-                    "generated_at": payload.get("generated_at") if payload else None,
-                }
+            revision = request.app.state.db.latest_snapshot_revision()
+            if revision != last:
+                last = revision
+                body = revision or {"snapshot_id": None, "generated_at": None}
                 yield f"event: snapshot\ndata: {json.dumps(body, ensure_ascii=False)}\n\n"
             await asyncio.sleep(2)
 

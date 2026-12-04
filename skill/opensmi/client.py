@@ -156,9 +156,9 @@ class ServiceClient:
         )
 
     def nvitop(self, alias: str, retry: bool = False) -> Dict[str, Any]:
-        suffix = "?retry=1" if retry else ""
+        query = "refresh=1&retry=1" if retry else "refresh=1"
         return self._request(
-            "GET", f"/api/v1/nodes/{_quote(alias)}/nvitop{suffix}", timeout_s=60
+            "GET", f"/api/v1/nodes/{_quote(alias)}/nvitop?{query}", timeout_s=60
         )
 
     def gpu_state(self, alias: str) -> Dict[str, Any]:

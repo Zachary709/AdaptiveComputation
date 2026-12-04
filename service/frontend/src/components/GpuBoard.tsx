@@ -1,7 +1,7 @@
 import type { GpuDevice, NodeDocument, NvitopDevice, NvitopPayload, NvitopProcess, SeriesSample } from "../types";
 import type { NvitopState } from "../hooks/useNvitop";
 import { Sparkline } from "./Sparkline";
-import { channelLabel, shortGpuName, shortNodeName } from "../format";
+import { channelLabel, formatTime, isLocalNode, shortGpuName, shortNodeName } from "../format";
 
 interface GpuBoardProps {
   nodes: NodeDocument[];
@@ -78,9 +78,10 @@ function samplesFor(payload: NvitopPayload | null, node: NodeDocument): SeriesSa
       utilization_percent: device.utilization_percent,
     }));
   }
-  const now = new Date().toISOString();
+  const observedAt = node.gpu_observed_at ?? node.last_successful_at ?? node.observed_at;
+  if (!observedAt) return [];
   return (node.hardware?.gpu?.devices ?? []).map((device) => ({
-    generated_at: now,
+    generated_at: observedAt,
     gpu_index: device.index,
     name: device.name,
     memory_total_mib: device.memory_total_mib,
@@ -144,6 +145,8 @@ function DeviceGpuBox({
   payload: NvitopPayload | null;
   error: string;
 }) {
+  const local = isLocalNode(node);
+  const channel = local ? "local" : node.channel;
   const liveDevices = payload?.devices ?? [];
   const snapshotDevices = node.hardware?.gpu?.devices ?? [];
   const views = liveDevices.length > 0 ? liveDevices.map(liveView) : snapshotDevices.map(snapshotView);
@@ -154,21 +157,29 @@ function DeviceGpuBox({
       <header className="device-box-head">
         <div>
           <strong>{shortNodeName(node.alias)}</strong>
-          <span className={`badge channel-${node.channel ?? "direct"}`}>
-            {channelLabel(node.channel)}
+          <span className={`badge channel-${channel ?? "direct"}`}>
+            {channelLabel(channel)}
           </span>
         </div>
-        {error ? (
+        {local ? (
+          <span className="badge">本机仅按需采样</span>
+        ) : error ? (
           <span className="badge bad">nvitop 不可用</span>
         ) : payload ? null : (
           <span className="badge">连接中</span>
         )}
+        {liveDevices.length === 0 && snapshotDevices.length > 0 ? (
+          <span className="muted">GPU 快照：{formatTime(node.gpu_observed_at ?? node.last_successful_at ?? node.observed_at)}</span>
+        ) : null}
+        <a className="nvitop-link" href={`/nvitop/${encodeURIComponent(node.alias)}`} target="_blank" rel="noopener">
+          打开 nvitop
+        </a>
       </header>
       <div className="gpu-grid">
         {views.map((view) => (
           <GpuPanel key={view.index} view={view} samples={samples} />
         ))}
-        {views.length === 0 ? <span className="muted">没有 GPU</span> : null}
+        {views.length === 0 ? <span className="muted">{local ? "暂无 GPU 快照" : "没有 GPU"}</span> : null}
       </div>
     </article>
   );
@@ -182,7 +193,7 @@ export function GpuBoard({ nodes, live }: GpuBoardProps) {
     <section className="panel board">
       <div className="board-title">
         <h2>显卡</h2>
-        <span className="muted">每 5 秒刷新</span>
+        <span className="muted">远端每 5 秒刷新 · 本机显示最近的 GPU 快照</span>
       </div>
       <div className="gpu-board">
         {ordered.map((node) => (

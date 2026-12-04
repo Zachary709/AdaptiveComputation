@@ -110,6 +110,7 @@ export interface NodeDocument {
   errors?: string[];
   observed_at?: string | null;
   last_successful_at?: string | null;
+  gpu_observed_at?: string | null;
   hardware?: {
     gpu?: { count?: number; available_count?: number; models?: string[]; devices?: GpuDevice[] };
     cpu?: { model?: string; logical_cores?: number; load_1m?: number };

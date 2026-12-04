@@ -19,16 +19,20 @@ class ProcessCleanupError(RuntimeError):
     pass
 
 
-async def run_managed(
-    argv: List[str], *, timeout_s: float, stdin_bytes: Optional[bytes] = None,
-    target: str = "local", transport: Optional[List[str]] = None,
-) -> Tuple[int, str, str]:
+async def wait_managed_target(target: str) -> None:
     if target in _BLOCKED:
         raise ProcessCleanupError(_BLOCKED[target])
     while _CLEANING.get(target):
         await asyncio.shield(asyncio.gather(*list(_CLEANING[target])))
     if target in _BLOCKED:
         raise ProcessCleanupError(_BLOCKED[target])
+
+
+async def run_managed(
+    argv: List[str], *, timeout_s: float, stdin_bytes: Optional[bytes] = None,
+    target: str = "local", transport: Optional[List[str]] = None,
+) -> Tuple[int, str, str]:
+    await wait_managed_target(target)
     command = transport or [sys.executable, "-u", "-c", RUNNER_SOURCE]
     proc = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

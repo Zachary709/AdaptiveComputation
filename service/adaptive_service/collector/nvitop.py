@@ -1,24 +1,30 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import json
+import logging
 import re
 import shlex
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterable, Mapping, Optional, Set
 
 from adaptive_core.processes import RUNNER_SOURCE, run_managed
 
+from .nvml_sampler import NVMLSampler
+from .nvml_ssh import SSHNVMLSession
+
 _ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GPU_IDLE = "idle"
 _GPU_OCCUPIED = "occupied"
 _TIMEOUT_S = 45
 _REFRESH_S = 5.0
+_LOCAL_RETRY_MAX_S = 60.0
 _SYNC_S = 15.0
 _HISTORY_S = 5 * 60.0
+
+logger = logging.getLogger(__name__)
 
 _LOCATE_SCRIPT = r"""
 NVITOP=$(command -v nvitop 2>/dev/null || true)
@@ -52,100 +58,17 @@ if [ ! -x "$PYTHON" ]; then
 fi
 """
 
-_JSON_SCRIPT = r"""
-import json
-import math
-from datetime import datetime
-
-import psutil
-from nvitop import Device
-
-
-def finite(value, digits=2):
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return 0
-    if not math.isfinite(value):
-        return 0
-    return round(value, digits)
-
-
-def temperature(value):
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value):
-        return None
-    return int(round(value))
-
-
-def power(value):
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(value) or value <= 0:
-        return None
-    return round(value / 1000.0, 1)
-
-
-cpu_percent = finite(psutil.cpu_percent(interval=0.2), 1)
-memory = psutil.virtual_memory()
-memory_total_mib = finite(memory.total / 1024**2)
-memory_used_mib = finite((memory.total - memory.available) / 1024**2)
-
-
-devices = []
-for device in Device.all():
-    processes = []
-    for pid, process in device.processes().items():
-        memory = process.gpu_memory()
-        processes.append(
-            {
-                "pid": pid,
-                "name": process.name(),
-                "user": process.username(),
-                "memory_mib": finite(memory / 1024**2) if memory else 0,
-                "command": process.command(),
-            }
-        )
-    memory = device.memory_info()
-    devices.append(
-        {
-            "index": device.index,
-            "name": device.name(),
-            "memory_total_mib": finite(memory.total / 1024**2),
-            "memory_used_mib": finite(memory.used / 1024**2),
-            "utilization_percent": finite(device.gpu_utilization(), 0),
-            "temperature": temperature(device.temperature()),
-            "power_w": power(device.power_usage()),
-            "processes": processes,
-        }
-    )
-print(
-    json.dumps(
-        {
-            "observed_at": datetime.now().astimezone().isoformat(),
-            "cpu_percent": cpu_percent,
-            "memory_total_mib": memory_total_mib,
-            "memory_used_mib": memory_used_mib,
-            "devices": devices,
-        },
-        ensure_ascii=False,
-    )
-)
-"""
-
-_JSON_PAYLOAD = base64.b64encode(_JSON_SCRIPT.encode("utf-8")).decode("ascii")
-
 _TEXT_SCRIPT = _LOCATE_SCRIPT + '\nCOLUMNS=160 "$NVITOP" --once\n'
+_SAMPLER_SOURCE = Path(__file__).with_name("nvml_sampler.py").read_text(encoding="utf-8")
+_NVML_COMMAND = shlex.join([
+    "bash", "-lc",
+    _LOCATE_SCRIPT + '\nexec "$PYTHON" -u -c '
+    + shlex.join([_SAMPLER_SOURCE, str(_TIMEOUT_S), str(_TIMEOUT_S + _LOCAL_RETRY_MAX_S)]),
+])
 
-_JSON_COMMAND = (
-    _LOCATE_SCRIPT
-    + f'\n"$PYTHON" -c "import base64; exec(base64.b64decode(\'{_JSON_PAYLOAD}\'))"\n'
-)
+
+def _target_alias(node: Mapping[str, Any]) -> str:
+    return str((node.get("connection") or {}).get("alias") or node["alias"])
 
 
 def is_local(node: Mapping[str, Any]) -> bool:
@@ -153,14 +76,17 @@ def is_local(node: Mapping[str, Any]) -> bool:
     return node.get("channel") == "local" or connection.get("channel") == "local"
 
 
-def _pollable(node: Mapping[str, Any]) -> bool:
+def _monitorable(node: Mapping[str, Any]) -> bool:
     alias = str(node.get("alias") or "")
     return (
-        not is_local(node)
-        and bool(node.get("reachable"))
+        bool(node.get("reachable"))
         and not node.get("stale")
         and _ALIAS_PATTERN.fullmatch(alias) is not None
     )
+
+
+def _pollable(node: Mapping[str, Any]) -> bool:
+    return not is_local(node) and _monitorable(node)
 
 
 class NvitopManager:
@@ -171,29 +97,38 @@ class NvitopManager:
         self._cache: Dict[str, Dict[str, Any]] = {}
         self._history: Dict[str, Deque[Dict[str, Any]]] = {}
         self._errors: Dict[str, str] = {}
-        self._local_cache: Dict[str, Dict[str, Any]] = {}
-        self._local_history: Dict[str, Deque[Dict[str, Any]]] = {}
+        self._remote_sessions: Dict[str, SSHNVMLSession] = {}
+        self._local_cache: Optional[Dict[str, Any]] = None
+        self._local_history: Deque[Dict[str, Any]] = deque()
         self._local_lock: Optional[asyncio.Lock] = None
+        self._local_sampler = NVMLSampler()
+        self._local_worker: Optional[ThreadPoolExecutor] = None
+        self._local_task: Optional[asyncio.Task[None]] = None
+        self._local_error: Optional[str] = None
+        self._local_recovered: Optional[asyncio.Future[None]] = None
+        self._local_enabled = False
+        self._stopping = False
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self._nodes: Dict[str, Dict[str, Any]] = {}
         self._supervisor: Optional[asyncio.Task[None]] = None
 
     def cached(self, alias: str, *, local: bool = False) -> Optional[Dict[str, Any]]:
-        cache, histories = (
-            (self._local_cache, self._local_history) if local else (self._cache, self._history)
-        )
-        payload = cache.get(alias)
+        if local:
+            if self._local_cache is None:
+                return None
+            return {**self._local_cache, "alias": alias, "samples": list(self._local_history)}
+        payload = self._cache.get(alias)
         if payload is None:
             return None
-        return {**payload, "samples": list(histories.get(alias, ()))}
+        return {**payload, "samples": list(self._history.get(alias, ()))}
 
     def _local_query_lock(self) -> asyncio.Lock:
         if self._local_lock is None:
             self._local_lock = asyncio.Lock()
         return self._local_lock
 
-    def error(self, alias: str) -> Optional[str]:
-        return self._errors.get(alias)
+    def error(self, alias: str, *, local: bool = False) -> Optional[str]:
+        return self._local_error if local else self._errors.get(alias)
 
     async def gpu_states(
         self,
@@ -205,8 +140,8 @@ class NvitopManager:
         alias = str(node["alias"])
         if not is_local(node):
             return self.states(alias, window_s=window_s, max_memory_mib=max_memory_mib)
-        payload = await self.sample_local(node)
-        # 只判定本次确实读到的 GPU，不使用已经消失的设备的历史样本。
+        payload = await self.sample_local(node, only_if_empty=True)
+        # 只判定最近一次采集确实读到的 GPU。
         result = self._states_from_history(
             alias,
             payload["samples"],
@@ -214,7 +149,7 @@ class NvitopManager:
             max_memory_mib=max_memory_mib,
             latest_indices={device["index"] for device in payload["devices"]},
         )
-        return {**result, "sampling": "on-demand"}
+        return {**result, "sampling": payload["sampling"]}
 
     def states(
         self, alias: str, *, window_s: int, max_memory_mib: int,
@@ -264,10 +199,12 @@ class NvitopManager:
                 continue
             if latest_indices is not None and index not in latest_indices:
                 continue
-            total = float(sample.get("memory_total_mib") or 0)
-            free = float(sample.get("memory_free_mib") or 0)
-            used = max(0.0, total - free)
-            used_by_index[index] = max(used_by_index.get(index, 0.0), used)
+            used = sample.get("memory_used_mib")
+            if used is None:
+                total = float(sample.get("memory_total_mib") or 0)
+                free = float(sample.get("memory_free_mib") or 0)
+                used = max(0.0, total - free)
+            used_by_index[index] = max(used_by_index.get(index, 0.0), float(used))
         if not used_by_index:
             raise RuntimeError(f"{alias} has no GPU samples in the last {window_s}s")
         return {
@@ -288,87 +225,160 @@ class NvitopManager:
 
     async def start(self, database: Any) -> None:
         self._control_dir.mkdir(parents=True, exist_ok=True)
+        self._stopping = False
         self._supervisor = asyncio.create_task(self._supervise(database))
 
     async def stop(self) -> None:
-        if self._supervisor is not None:
-            self._supervisor.cancel()
-        tasks = list(self._tasks.values())
-        for task in tasks:
+        self._stopping = True
+        pending = [*self._tasks.values(), *(task for task in (self._local_task, self._supervisor) if task is not None)]
+        for task in pending:
             task.cancel()
-        pending = tasks + ([self._supervisor] if self._supervisor is not None else [])
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
-        self._supervisor = None
+        self._supervisor = self._local_task = None
+        self._local_enabled = False
+        try:
+            await asyncio.gather(*(self._close_remote(alias) for alias in list(self._remote_sessions)))
+        finally:
+            await self._close_local()
+
+    async def _close_local(self) -> None:
+        try:
+            if self._local_worker is not None:
+                # 取消协程不会中断已开始的 NVML 调用，在线程中排队关闭以等待它结束。
+                await asyncio.get_running_loop().run_in_executor(self._local_worker, self._local_sampler.close)
+        finally:
+            if self._local_worker is not None:
+                self._local_worker.shutdown(wait=True)
+                self._local_worker = None
+            self._local_cache = self._local_error = None
+            self._local_history.clear()
+            self._local_lock = None
+            self._local_sampler = NVMLSampler()
+
+    async def _close_remote(self, alias: str) -> None:
+        session = self._remote_sessions.get(alias)
+        if session is not None:
+            await session.close()
+            self._remote_sessions.pop(alias, None)
+        self._cache.pop(alias, None)
+        self._history.pop(alias, None)
+        self._errors.pop(alias, None)
 
     async def _supervise(self, database: Any) -> None:
         while True:
             payload = database.latest_snapshot()
-            online = {
-                str(node["alias"]): node for node in (payload or {}).get("nodes") or []
-                if _pollable(node)
-            }
-            removed = []
-            for alias in self._tasks.keys() - online.keys():
-                task = self._tasks.pop(alias)
-                self._nodes.pop(alias, None)
-                task.cancel()
-                removed.append(task)
-            if removed:
+            candidates = [node for node in (payload or {}).get("nodes") or [] if _monitorable(node)]
+            self._local_enabled = any(is_local(node) for node in candidates)
+            if self._local_enabled and (self._local_task is None or self._local_task.done()):
+                self._local_task = asyncio.create_task(self._loop_local())
+            online = {str(node["alias"]): node for node in candidates if not is_local(node)}
+            offline = self._tasks.keys() - online.keys()
+            if offline:
+                removed = []
+                for alias in offline:
+                    task = self._tasks.pop(alias)
+                    self._nodes.pop(alias, None)
+                    task.cancel()
+                    removed.append(task)
                 await asyncio.gather(*removed, return_exceptions=True)
+                await asyncio.gather(*(self._close_remote(alias) for alias in offline))
             for node in online.values():
                 self.ensure(node)
             await asyncio.sleep(_SYNC_S)
 
     def ensure(self, node: Dict[str, Any]) -> None:
-        if not _pollable(node):
+        if self._stopping or not _pollable(node):
             return
         alias = str(node["alias"])
         self._nodes[alias] = node
+        if alias not in self._remote_sessions:
+            self._remote_sessions[alias] = SSHNVMLSession(_TIMEOUT_S)
         current = self._tasks.get(alias)
         if current is not None and not current.done():
             return
         self._tasks[alias] = asyncio.create_task(self._loop(alias))
 
-    async def sample_local(self, node: Mapping[str, Any]) -> Dict[str, Any]:
+    async def _loop_local(self) -> None:
+        retry_s = self._refresh_s
+        while True:
+            if self._local_enabled:
+                try:
+                    await self._refresh_local()
+                except RuntimeError:
+                    recovered = asyncio.get_running_loop().create_future()
+                    self._local_recovered = recovered
+                    try:
+                        done, _ = await asyncio.wait([recovered], timeout=retry_s)
+                    finally:
+                        self._local_recovered = None
+                        recovered.cancel()
+                    if not done:
+                        retry_s = min(retry_s * 2, _LOCAL_RETRY_MAX_S)
+                        continue
+                retry_s = self._refresh_s
+            await asyncio.sleep(self._refresh_s)
+
+    async def _refresh_local(self, *, only_if_empty: bool = False) -> None:
+        async with self._local_query_lock():
+            if self._stopping:
+                raise RuntimeError("本机 NVML 采样已停止")
+            if only_if_empty and self._local_cache is not None:
+                return
+            if self._local_worker is None:
+                self._local_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="adaptive-nvml")
+            try:
+                payload = await asyncio.get_running_loop().run_in_executor(self._local_worker, self._local_sampler.sample)
+            except RuntimeError as exc:
+                self._local_cache = None
+                self._local_history.clear()
+                error = f"本机 {exc}"
+                if error != self._local_error:
+                    logger.warning("%s", error)
+                self._local_error = error
+                raise RuntimeError(error) from exc
+            self._append_history(self._local_history, payload)
+            self._local_cache = payload
+            self._local_error = None
+            if self._local_recovered is not None and not self._local_recovered.done():
+                self._local_recovered.set_result(None)
+
+    async def sample_local(self, node: Mapping[str, Any], *, only_if_empty: bool = False) -> Dict[str, Any]:
         alias = str(node["alias"])
         if not is_local(node):
-            raise ValueError(f"{alias} is not a local node")
-        async with self._local_query_lock():
-            try:
-                payload = await self._fetch(node)
-                for device in payload["devices"]:
-                    total = device["memory_total_mib"]
-                    used = device["memory_used_mib"]
-                    if total <= 0 or not 0 <= used <= total:
-                        raise RuntimeError(f"{alias} GPU{device['index']} 显存读数无效")
-            except (OSError, RuntimeError, ValueError):
-                self._local_cache.pop(alias, None)
-                raise
-            history = self._local_history.setdefault(alias, deque())
-            self._append_history(history, payload)
-            payload = {**payload, "sampling": "on-demand"}
-            self._local_cache[alias] = payload
-            return {**payload, "samples": list(history)}
+            raise ValueError(f"{alias} 不是本机节点")
+        await self._refresh_local(only_if_empty=only_if_empty)
+        payload = self.cached(alias, local=True)
+        assert payload is not None
+        return payload
 
     async def retry(self, node: Dict[str, Any]) -> Dict[str, Any]:
         if is_local(node):
             return await self.sample_local(node)
-        alias = str(node["alias"])
-        payload = await self._fetch(node)
-        self._cache[alias] = payload
-        self._append_history(self._history.setdefault(alias, deque()), payload)
-        self._errors.pop(alias, None)
         self.ensure(node)
-        return payload
+        return await self._refresh_remote(node)
+
+    async def _refresh_remote(self, node: Dict[str, Any]) -> Dict[str, Any]:
+        alias = str(node["alias"])
+        try:
+            payload = await self._fetch(node)
+        except (OSError, RuntimeError, ValueError) as exc:
+            error = str(exc)
+            self._cache.pop(alias, None)
+            self._history.pop(alias, None)
+            if self._errors.get(alias) != error:
+                logger.warning("%s: %s", alias, error)
+            self._errors[alias] = error
+            raise
+        self._cache[alias] = payload
+        history = self._history.setdefault(alias, deque())
+        self._append_history(history, payload)
+        self._errors.pop(alias, None)
+        return {**payload, "samples": list(history)}
 
     async def run_text(self, node: Dict[str, Any]) -> str:
-        alias = str(node["alias"])
-        if is_local(node):
-            async with self._local_query_lock():
-                return await self._run(alias, _TEXT_SCRIPT, True)
-        return await self._run(alias, _TEXT_SCRIPT, False)
+        return await self._run(_target_alias(node), _TEXT_SCRIPT, is_local(node))
 
     async def run_script(
         self, node: Dict[str, Any], script: str, timeout_s: float = _TIMEOUT_S
@@ -382,14 +392,10 @@ class NvitopManager:
             if node is None or not _pollable(node):
                 return
             try:
-                payload = await self._fetch(node)
-            except (OSError, RuntimeError, json.JSONDecodeError) as exc:
-                self._errors[alias] = str(exc)
-                self._cache.pop(alias, None)
-            else:
-                self._cache[alias] = payload
-                self._append_history(self._history.setdefault(alias, deque()), payload)
-                self._errors.pop(alias, None)
+                await self._refresh_remote(node)
+            except (OSError, RuntimeError, ValueError):
+                # 错误由 _refresh_remote 记录并提供给客户端。
+                pass
             await asyncio.sleep(self._refresh_s)
 
     @staticmethod
@@ -408,7 +414,8 @@ class NvitopManager:
                     "gpu_index": device.get("index"),
                     "name": device.get("name"),
                     "memory_total_mib": total,
-                    "memory_free_mib": max(0.0, total - used),
+                    "memory_used_mib": used,
+                    "memory_free_mib": device.get("memory_free_mib", max(0.0, total - used)),
                     "utilization_percent": float(device.get("utilization_percent") or 0),
                 }
             )
@@ -425,38 +432,30 @@ class NvitopManager:
 
     async def _fetch(self, node: Mapping[str, Any]) -> Dict[str, Any]:
         alias = str(node["alias"])
-        raw = await self._run(alias, _JSON_COMMAND, is_local(node))
-        payload = json.loads(raw)
-        if not isinstance(payload.get("devices"), list):
-            raise RuntimeError("nvitop 返回格式错误")
+        session = self._remote_sessions.get(alias)
+        if self._stopping or not _pollable(node) or session is None:
+            raise RuntimeError(f"设备不能使用远端 NVML 采样：{alias}")
+        target = _target_alias(node)
+        payload = await session.sample(target, self._ssh_command(target, _NVML_COMMAND))
         return {"alias": alias, **payload}
+
+    def _ssh_command(self, alias: str, command: str) -> list[str]:
+        return [
+            "ssh", "-T",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={self._control_dir / 'cm-%C'}",
+            "-o", "ControlPersist=600",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2",
+            "--", alias, command,
+        ]
 
     async def _run(
         self, alias: str, script: str, local: bool, timeout_s: float = _TIMEOUT_S
     ) -> str:
-        if local:
-            command = None
-        else:
-            control_path = self._control_dir / "cm-%C"
-            command = [
-                "ssh",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=8",
-                "-o",
-                "ControlMaster=auto",
-                "-o",
-                f"ControlPath={control_path}",
-                "-o",
-                "ControlPersist=600",
-                "-o",
-                "ServerAliveInterval=5",
-                "-o",
-                "ServerAliveCountMax=2",
-                alias,
-                shlex.join(["python3", "-u", "-c", RUNNER_SOURCE]),
-            ]
+        command = None if local else self._ssh_command(alias, shlex.join(["python3", "-u", "-c", RUNNER_SOURCE]))
         try:
             rc, stdout, stderr = await run_managed(["bash", "-lc", script], timeout_s=timeout_s,
                                                   target="local" if local else f"ssh:{alias}", transport=command)

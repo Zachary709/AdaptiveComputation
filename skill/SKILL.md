@@ -273,9 +273,10 @@ reads `server` from `local.json`. Do not use a public address or plain HTTP.
    Its output carries no service claim, and `run` refuses it.
 
    The planner reads each GPU's state from the service. The service reports
-   `idle` only when every nvitop sample in the last 30 seconds used at most
-   1 GiB of GPU memory, and `occupied` otherwise. For the service host, each
-   state request takes a fresh sample; a single sample in that window does not
+   `idle` only when every available sample in the last 30 seconds used at
+   most 1 GiB of GPU memory, and `occupied` otherwise. Used memory from NVML
+   v2 excludes memory reserved by the driver. The service host takes a sample
+   on demand only if its resident cache is empty. A single sample does not
    establish continuous idleness. A graphics process does not count as busy
    by itself. Planning fails when the service cannot return a state.
    Use `--gpu-state snapshot` only for offline review, which falls back

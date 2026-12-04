@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 
 import { api } from "../api";
-import { isLocalNode } from "../format";
 import type { NodeDocument, NvitopPayload } from "../types";
 
 export interface NvitopState {
@@ -11,55 +10,48 @@ export interface NvitopState {
 
 export function useNvitopMap(nodes: NodeDocument[]): Record<string, NvitopState> {
   const [data, setData] = useState<Record<string, NvitopState>>({});
-  const aliases = nodes.filter((node) => !isLocalNode(node)).map((node) => node.alias);
+  const aliases = nodes.map((node) => node.alias);
   const key = aliases.join("|");
 
   useEffect(() => {
     if (!key) return;
-    let active = true;
-    let busy = false;
+    const controller = new AbortController();
+    const pending = new Set<string>();
     const aliases = key.split("|");
 
-    async function load(retry: boolean) {
-      if (busy || aliases.length === 0) {
-        return;
+    async function load(alias: string, retry: boolean) {
+      if (pending.has(alias)) return;
+      pending.add(alias);
+      try {
+        const suffix = retry ? "?retry=1" : "";
+        const payload = await api<NvitopPayload>(
+          `/api/v1/nodes/${encodeURIComponent(alias)}/nvitop${suffix}`,
+          { signal: controller.signal },
+        );
+        if (!controller.signal.aborted) {
+          setData((current) => ({ ...current, [alias]: { payload, error: "" } }));
+        }
+      } catch (caught) {
+        if (!controller.signal.aborted) {
+          setData((current) => {
+            const last = current[alias]?.payload;
+            return {
+              ...current,
+              [alias]: { payload: last?.sampling === "nvml" ? null : last ?? null, error: String(caught) },
+            };
+          });
+        }
+      } finally {
+        pending.delete(alias);
       }
-      busy = true;
-      const entries = await Promise.all(
-        aliases.map(async (alias) => {
-          try {
-            const suffix = retry ? "?retry=1" : "";
-            const payload = await api<NvitopPayload>(
-              `/api/v1/nodes/${encodeURIComponent(alias)}/nvitop${suffix}`,
-            );
-            return [alias, { payload, error: "" }] as const;
-          } catch (caught) {
-            return [alias, { payload: null, error: String(caught) }] as const;
-          }
-        }),
-      );
-      if (active) {
-        setData((current) => {
-          const next = { ...current };
-          for (const [alias, state] of entries) {
-            if (state.error && next[alias]?.payload) {
-              next[alias] = { payload: next[alias].payload, error: state.error };
-            } else {
-              next[alias] = state;
-            }
-          }
-          return next;
-        });
-      }
-      busy = false;
     }
 
-    void load(true);
+    for (const alias of aliases) void load(alias, true);
     const timer = window.setInterval(() => {
-      void load(false);
+      for (const alias of aliases) void load(alias, false);
     }, 5000);
     return () => {
-      active = false;
+      controller.abort();
       window.clearInterval(timer);
     };
   }, [key]);

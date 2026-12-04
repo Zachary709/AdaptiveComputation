@@ -107,18 +107,18 @@ devices can reach the service through `tailscale serve`:
 - `GET /nodes/{alias}/directories/{kind}` — immediate child directories and
   sizes for a registered `data` or `model` path
 - `GET /nodes/{alias}/uv-cache` — uv cache packages, Python versions, and project lock files
-- `GET /nodes/{alias}/nvitop` — structured GPU and process state. For local
-  nodes, `?refresh=1` takes one sample; ordinary reads (including `?retry=1`)
-  return the last explicitly collected sample with its original timestamp,
-  or 503 if none is available. Remote reads retain the existing cache and retry behavior.
-- `GET /nodes/{alias}/nvitop/text` — one-shot nvitop terminal output; local
-  nodes require `?refresh=1`. Reading without it returns 503 and does not sample.
+- `GET /nodes/{alias}/nvitop` — live measurements and five-minute history.
+  Each node uses a resident NVML session. `?refresh=1` takes an extra sample
+  using the same handles. Responses include `sampling: "nvml"`, CPU and RAM,
+  and `processes: []`; `nvml_read_ms` measures the four GPU queries for that node.
+- `GET /nodes/{alias}/nvitop/text?refresh=1` — one-shot nvitop output including
+  process details. A request without `refresh=1` returns HTTP 503 and does not
+  run nvitop.
 - `GET /nodes/{alias}/gpu-state` — per-GPU `idle` or `occupied` state; `idle`
-  means every available nvitop sample in the last 30 seconds used at most
-  1 GiB of GPU memory. Each local request takes a fresh sample and reports
-  `sampling: "on-demand"`. If only one sample exists in the window, it alone
-  decides; this does not establish continuous idleness. A failed local reading
-  returns 503; it never falls back to inventory data.
+  means every available sample in the last 30 seconds used at most 1 GiB of GPU
+  memory. Local requests reuse the NVML history and take one sample only if
+  the cache is empty. An unavailable local sampler returns HTTP 503; inventory
+  data is not used in place of a live state.
 - `POST /inventory/refresh`, `GET /jobs/{id}`
 - `GET /environments`, `POST /environments`
 - `GET /allocations`, `POST /allocations`, `DELETE /allocations/{alias}/{gpu}`
@@ -130,7 +130,7 @@ devices can reach the service through `tailscale serve`:
   and `owner`
 - `GET /plans/{plan_id}` — plan summary with expanded devices
 - `POST /plans/{plan_id}/claim` — check the devices and reserve them for
-  `target`; reads local nodes once per claim and uses the monitored state for
+  `target`; uses the same monitored state as `/gpu-state` for both local and
   remote nodes. Returns 409 with per-device conflicts when a node is
   unreachable, GPU state is unavailable, a GPU is occupied, or another user holds it.
 - `POST /plans/{plan_id}/release` — release the plan's allocations
@@ -139,12 +139,15 @@ devices can reach the service through `tailscale serve`:
 - `GET /audit`
 - `GET /events` — server-sent snapshot version events
 
-`GET /healthz` is unauthenticated. `GET /nvitop/{alias}` serves the terminal
-view. The board displays the last GPU inventory for local nodes. Opening the
-local terminal page does not sample; click **刷新** to read once. The board and
-terminal views still refresh remote GPUs every five seconds.
+`GET /healthz` is unauthenticated. The board refreshes local and remote
+telemetry every five seconds. `GET /nvitop/{alias}` serves the terminal view.
+Terminal pages only read full GPU and process details when **刷新** is clicked.
 
-常规定时采集、首次启动时的采集和环境报告复核不运行 `nvidia-smi`。GPU 清单、驱动版本及备用 GPU 样本沿用最近一次完整采集，并保留该次采集时间。只在服务器本地时间每天 03:00 自动进行含 `nvidia-smi` 的完整采集；显式调用 `POST /api/v1/inventory/refresh` 仍可手动完整采集。只有在线远端节点会在后台进行 nvitop 采样。
+常规定时采集、首次启动时的采集和环境报告复核不运行 `nvidia-smi`。GPU 清单、驱动版本及备用 GPU 样本沿用最近一次完整采集，并保留该次采集时间。只在服务器本地时间每天 03:00 自动进行含 `nvidia-smi` 的完整采集；显式调用 `POST /api/v1/inventory/refresh` 仍可手动完整采集。
+
+本机在服务进程内使用专用线程，远端使用一条 SSH 采样连接和已有 nvitop 的 Python 环境（需要 `psutil` 和 `nvidia-ml-py`）。采样程序随 SSH 连接断开或空闲超时而退出，不在远端写文件。健康运行时每个会话只初始化一次 NVML 并缓存设备句柄。实时采样只读利用率、显存、温度、功率及 CPU、内存，不枚举 GPU 进程。GPU 曲线和空闲判定使用 NVML v2 的 `used`，不计入驱动预留显存。
+
+采样失败时清除节点缓存和历史；会话失效时先释放旧句柄，下次采样重建会话。相同的连续错误只记录一次。本机后台从 5 秒开始退避重试，最长等待 60 秒，成功后恢复 5 秒采样。`?refresh=1` 或本机缺少样本时的 GPU 状态查询可立即重试。服务不修改 Persistence Mode。
 
 ## 库存历史与磁盘空间
 
@@ -160,6 +163,6 @@ uv run python -m pytest -q service/tests
 ```
 
 `test_local_nvitop.py` 使用真实本机清单和临时 SQLite 数据库。设置 `ADAPTIVE_TEST_REAL_GPU=1`
-可在已安装 nvitop 的 NVIDIA 主机上验证实际按需采样和规划申请，不写入运行中服务的数据库。
+可在已安装 nvitop 的 NVIDIA 主机上验证常驻 NVML、缓存、规划申请和按需进程查看，不写入运行中服务的数据库。
 
 Inventory field details are in [`references/inventory-schema.md`](references/inventory-schema.md).

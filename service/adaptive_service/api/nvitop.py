@@ -14,7 +14,7 @@ router = APIRouter(tags=["nvitop"])
 
 _ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _NO_STORE = {"Cache-Control": "no-store"}
-_LOCAL_REFRESH_REQUIRED = "本机 GPU 不自动采样；请使用 ?refresh=1 按需读取。"
+_TEXT_REFRESH_REQUIRED = "完整 GPU 与进程详情仅按需读取；请使用 ?refresh=1。"
 
 
 def _node(request: Request, alias: str) -> dict:
@@ -43,25 +43,27 @@ async def node_nvitop(
         if not refresh:
             cached = manager.cached(node_alias, local=True)
             if cached is None:
-                return JSONResponse({"error": _LOCAL_REFRESH_REQUIRED}, status_code=503, headers=_NO_STORE)
+                error = manager.error(node_alias, local=True) or "本机 NVML 采样尚未就绪"
+                return JSONResponse({"error": error}, status_code=503, headers=_NO_STORE)
             return JSONResponse(cached, headers=_NO_STORE)
         try:
             payload = await manager.sample_local(node)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502, headers=_NO_STORE)
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503, headers=_NO_STORE)
         return JSONResponse(payload, headers=_NO_STORE)
 
-    cached = manager.cached(node_alias)
-    error = manager.error(node_alias)
-    if cached is not None and (not retry or error is None):
-        return JSONResponse(cached)
-    if not retry and error is not None:
-        return JSONResponse({"error": error}, status_code=502)
+    if not refresh:
+        cached = manager.cached(node_alias)
+        error = manager.error(node_alias)
+        if cached is not None and (not retry or error is None):
+            return JSONResponse(cached, headers=_NO_STORE)
+        if not retry and error is not None:
+            return JSONResponse({"error": error}, status_code=502, headers=_NO_STORE)
     try:
         payload = await manager.retry(node)
     except (OSError, RuntimeError, ValueError) as exc:
-        return JSONResponse({"error": str(exc)}, status_code=502)
-    return JSONResponse(payload)
+        return JSONResponse({"error": str(exc)}, status_code=502, headers=_NO_STORE)
+    return JSONResponse(payload, headers=_NO_STORE)
 
 
 @router.get("/nodes/{alias}/gpu-state")
@@ -86,8 +88,8 @@ async def node_nvitop_text(
     refresh: bool = Query(default=False),
 ) -> PlainTextResponse:
     node = _node(request, alias)
-    if is_local(node) and not refresh:
-        return PlainTextResponse(_LOCAL_REFRESH_REQUIRED, status_code=503, headers=_NO_STORE)
+    if not refresh:
+        return PlainTextResponse(_TEXT_REFRESH_REQUIRED, status_code=503, headers=_NO_STORE)
     try:
         output = await request.app.state.nvitop.run_text(node)
     except (OSError, RuntimeError) as exc:
@@ -96,13 +98,10 @@ async def node_nvitop_text(
 
 
 def nvitop_page(alias: str, request: Request) -> str:
-    node = _node(request, alias)
-    local = is_local(node)
+    _node(request, alias)
     escaped = html.escape(alias)
     alias_json = json.dumps(alias)
-    auto_refresh = json.dumps(not local)
-    refresh_label = "本机仅按需刷新" if local else "每 5 秒刷新"
-    initial_output = "点击刷新读取本机 GPU。" if local else "读取中..."
+    refresh_label = "完整进程详情 · 按需刷新"
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -149,20 +148,18 @@ def nvitop_page(alias: str, request: Request) -> str:
   </div>
   <button id="refresh" type="button">刷新</button>
 </header>
-<pre id="output">{initial_output}</pre>
+<pre id="output">点击刷新读取 GPU 与进程。</pre>
 <script>
 const alias = {alias_json};
-const autoRefresh = {auto_refresh};
 const output = document.getElementById("output");
 const meta = document.getElementById("meta");
 const refreshButton = document.getElementById("refresh");
 
-async function load(requested = false) {{
+async function load() {{
   if (refreshButton.disabled) return;
   refreshButton.disabled = true;
   try {{
-    const suffix = requested ? "?refresh=1" : "";
-    const response = await fetch(`/api/v1/nodes/${{encodeURIComponent(alias)}}/nvitop/text${{suffix}}`);
+    const response = await fetch(`/api/v1/nodes/${{encodeURIComponent(alias)}}/nvitop/text?refresh=1`);
     const text = await response.text();
     output.textContent = text;
     output.classList.toggle("error", !response.ok);
@@ -178,11 +175,7 @@ async function load(requested = false) {{
   }}
 }}
 
-refreshButton.addEventListener("click", () => void load(true));
-if (autoRefresh) {{
-  void load();
-  window.setInterval(load, 5000);
-}}
+refreshButton.addEventListener("click", () => void load());
 </script>
 </body>
 </html>

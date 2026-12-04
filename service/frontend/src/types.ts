@@ -9,6 +9,7 @@ export interface GpuDevice {
   uuid?: string;
   name?: string;
   memory_total_mib?: number;
+  memory_used_mib?: number;
   memory_free_mib?: number;
   utilization_gpu_percent?: number;
   temperature_c?: number | null;
@@ -204,6 +205,7 @@ export interface SeriesSample {
   uuid?: string;
   name?: string;
   memory_total_mib?: number;
+  memory_used_mib?: number;
   memory_free_mib?: number;
   utilization_percent?: number;
 }
@@ -221,6 +223,7 @@ export interface NvitopDevice {
   name: string;
   memory_total_mib: number;
   memory_used_mib: number;
+  memory_free_mib?: number;
   utilization_percent: number;
   temperature: number | null;
   power_w: number | null;
@@ -230,6 +233,7 @@ export interface NvitopDevice {
 export interface NvitopPayload {
   alias: string;
   observed_at: string;
+  sampling?: "nvml";
   cpu_percent: number;
   memory_total_mib: number;
   memory_used_mib: number;

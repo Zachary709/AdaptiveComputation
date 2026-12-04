@@ -16,6 +16,7 @@ interface SparklineProps {
 
 function fieldValue(sample: SeriesSample, field: SparkField): number {
   if (field === "memory_used_mib") {
+    if (sample.memory_used_mib != null) return sample.memory_used_mib;
     const total = Number(sample.memory_total_mib ?? 0);
     const free = Number(sample.memory_free_mib ?? 0);
     return Math.max(0, total - free);

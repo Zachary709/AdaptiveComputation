@@ -50,7 +50,7 @@ function snapshotView(device: GpuDevice): GpuView {
     index: device.index,
     name: device.name ?? "",
     total,
-    used: Math.max(0, total - free),
+    used: device.memory_used_mib ?? Math.max(0, total - free),
     utilization: device.utilization_gpu_percent ?? 0,
     temperature: device.temperature_c ?? null,
     power: device.power_draw_w ?? null,
@@ -74,7 +74,8 @@ function samplesFor(payload: NvitopPayload | null, node: NodeDocument): SeriesSa
       gpu_index: device.index,
       name: device.name,
       memory_total_mib: device.memory_total_mib,
-      memory_free_mib: Math.max(0, device.memory_total_mib - device.memory_used_mib),
+      memory_used_mib: device.memory_used_mib,
+      memory_free_mib: device.memory_free_mib ?? Math.max(0, device.memory_total_mib - device.memory_used_mib),
       utilization_percent: device.utilization_percent,
     }));
   }
@@ -85,6 +86,7 @@ function samplesFor(payload: NvitopPayload | null, node: NodeDocument): SeriesSa
     gpu_index: device.index,
     name: device.name,
     memory_total_mib: device.memory_total_mib,
+    memory_used_mib: device.memory_used_mib,
     memory_free_mib: device.memory_free_mib,
     utilization_percent: device.utilization_gpu_percent,
   }));
@@ -161,10 +163,8 @@ function DeviceGpuBox({
             {channelLabel(channel)}
           </span>
         </div>
-        {local ? (
-          <span className="badge">本机仅按需采样</span>
-        ) : error ? (
-          <span className="badge bad">nvitop 不可用</span>
+        {error ? (
+          <span className="badge bad" title={error}>实时采样不可用</span>
         ) : payload ? null : (
           <span className="badge">连接中</span>
         )}
@@ -193,7 +193,7 @@ export function GpuBoard({ nodes, live }: GpuBoardProps) {
     <section className="panel board">
       <div className="board-title">
         <h2>显卡</h2>
-        <span className="muted">远端每 5 秒刷新 · 本机显示最近的 GPU 快照</span>
+        <span className="muted">每 5 秒刷新</span>
       </div>
       <div className="gpu-board">
         {ordered.map((node) => (

@@ -92,6 +92,19 @@ function samplesFor(payload: NvitopPayload | null, node: NodeDocument): SeriesSa
   }));
 }
 
+function temperatureTone(value: number | null): "good" | "warn" | "bad" {
+  if (value === null) {
+    return "good";
+  }
+  if (value >= 80) {
+    return "bad";
+  }
+  if (value >= 65) {
+    return "warn";
+  }
+  return "good";
+}
+
 function GpuPanel({ view, samples }: { view: GpuView; samples: SeriesSample[] }) {
   const users = [
     ...new Set(
@@ -109,31 +122,36 @@ function GpuPanel({ view, samples }: { view: GpuView; samples: SeriesSample[] })
           <span className="gpu-users">用户 {users.join("、")}</span>
         ) : null}
         <span className="gpu-card-meta">
-          {view.temperature !== null ? `${view.temperature}°C` : "-"}
+          <span className={`temp-${temperatureTone(view.temperature)}`}>
+            {view.temperature !== null ? `${view.temperature}°C` : "-"}
+          </span>
           {" · "}
           {view.power !== null ? `${view.power}W` : "-"}
         </span>
       </div>
-      <div className="gpu-charts">
-        <Sparkline
-          samples={samples}
-          gpuIndex={view.index}
-          field="memory_used_mib"
-          max={view.total || undefined}
-          label="显存"
-          suffix=" GiB"
-          valueScale={1 / 1024}
-          digits={2}
-        />
-        <Sparkline
-          samples={samples}
-          gpuIndex={view.index}
-          field="utilization_percent"
-          max={100}
-          label="利用率"
-          suffix="%"
-        />
-      </div>
+      {view.error ? (
+        <span className="muted">设备读取失败，暂无图表</span>
+      ) : (
+        <div className="gpu-charts">
+          <Sparkline
+            samples={samples}
+            gpuIndex={view.index}
+            field="memory_used_mib"
+            max={view.total || undefined}
+            label="显存"
+            suffix=" GiB"
+            valueScale={1 / 1024}
+          />
+          <Sparkline
+            samples={samples}
+            gpuIndex={view.index}
+            field="utilization_percent"
+            max={100}
+            label="利用率"
+            suffix="%"
+          />
+        </div>
+      )}
     </article>
   );
 }

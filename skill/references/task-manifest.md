@@ -28,7 +28,7 @@ for a CPU/data task.
 ## Resource fields
 
 - `gpu_type`, `min_gpu_memory_gib`, and `min_gpu_free_memory_gib`;
-- `max_gpu_utilization_percent`;
+- `max_gpu_utilization_percent` (optional; omitted means no utilization cap, relying on service `idle` state or compute process checks);
 - `min_cpu_cores`, `min_memory`, and `min_disk`;
 - `disk_path` optionally selects a matching remote filesystem/work path. If
   omitted, the planner prefers the largest mounted non-root data filesystem

@@ -511,12 +511,20 @@ def _normalise_task(
 
     depends_on = _string_list(data.get("depends_on", data.get("dependencies", [])))
     nodes = _string_list(data.get("nodes", data.get("node_selector", [])))
-    try:
-        max_gpu_utilization = float(
-            data.get("max_gpu_utilization_percent", data.get("max_gpu_util", 5))
-        )
-    except (TypeError, ValueError) as exc:
-        raise PlanningError(f"task {task_id!r}: invalid max GPU utilization") from exc
+    raw_max_gpu_util = (
+        data.get("max_gpu_utilization_percent")
+        if "max_gpu_utilization_percent" in data
+        else data.get("max_gpu_util")
+    )
+    if raw_max_gpu_util is None:
+        max_gpu_utilization: Optional[float] = None
+    elif isinstance(raw_max_gpu_util, bool):
+        raise PlanningError(f"task {task_id!r}: invalid max GPU utilization")
+    else:
+        try:
+            max_gpu_utilization = float(raw_max_gpu_util)
+        except (TypeError, ValueError) as exc:
+            raise PlanningError(f"task {task_id!r}: invalid max GPU utilization") from exc
     task = {
         "id": task_id,
         "command": command,
@@ -558,7 +566,11 @@ def _normalise_task(
     }
     if task["placement"] not in {"pack", "spread", "performance"}:
         raise PlanningError(f"task {task_id!r}: placement must be pack, spread, or performance")
-    if not math.isfinite(task["max_gpu_utilization_percent"]) or task["max_gpu_utilization_percent"] < 0 or task["max_gpu_utilization_percent"] > 100:
+    if max_gpu_utilization is not None and (
+        not math.isfinite(max_gpu_utilization)
+        or max_gpu_utilization < 0
+        or max_gpu_utilization > 100
+    ):
         raise PlanningError(f"task {task_id!r}: max_gpu_utilization_percent must be 0..100")
     if task["master_port"] < 1 or task["master_port"] > 65535:
         raise PlanningError(f"task {task_id!r}: master_port must be 1..65535")
@@ -987,9 +999,11 @@ def _gpu_eligible(
         return False, f"GPU is allocated to {target}"
     if require_allocation and not target:
         return False, "GPU has no allocation"
-    util = _number(gpu.get("utilization_gpu_percent"), 0)
-    if util > _number(task.get("max_gpu_utilization_percent"), 5):
-        return False, "GPU utilization exceeds requested limit"
+    max_util = task.get("max_gpu_utilization_percent")
+    if max_util is not None:
+        util = _number(gpu.get("utilization_gpu_percent"), 0)
+        if util > float(max_util):
+            return False, "GPU utilization exceeds requested limit"
     wanted = str(task.get("gpu_type") or "").strip().lower()
     if wanted and wanted not in str(gpu.get("name") or "").lower():
         return False, "GPU model mismatch"

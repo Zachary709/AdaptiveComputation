@@ -8,12 +8,13 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Deque, Dict, Iterable, Mapping, Optional, Set
+from typing import Any, Awaitable, Callable, Deque, Dict, Iterable, Mapping, Optional, Set
 
 from adaptive_core.processes import RUNNER_SOURCE, run_managed
 
 from .nvml_sampler import NVMLSampler
 from .nvml_ssh import SSHNVMLSession
+from .probe import is_ignored_alias
 
 _ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GPU_IDLE = "idle"
@@ -82,6 +83,7 @@ def _monitorable(node: Mapping[str, Any]) -> bool:
         bool(node.get("reachable"))
         and not node.get("stale")
         and _ALIAS_PATTERN.fullmatch(alias) is not None
+        and not is_ignored_alias(alias)
     )
 
 
@@ -110,6 +112,8 @@ class NvitopManager:
         self._stopping = False
         self._tasks: Dict[str, asyncio.Task[None]] = {}
         self._nodes: Dict[str, Dict[str, Any]] = {}
+        self._local_aliases: Set[str] = set()
+        self._on_sample: Optional[Callable[[str, Dict[str, Any]], Awaitable[Any]]] = None
         self._supervisor: Optional[asyncio.Task[None]] = None
 
     def cached(self, alias: str, *, local: bool = False) -> Optional[Dict[str, Any]]:
@@ -223,13 +227,21 @@ class NvitopManager:
             ],
         }
 
-    async def start(self, database: Any) -> None:
+    async def start(
+        self,
+        database: Any,
+        *,
+        on_sample: Optional[Callable[[str, Dict[str, Any]], Awaitable[Any]]] = None,
+    ) -> None:
         self._control_dir.mkdir(parents=True, exist_ok=True)
         self._stopping = False
+        self._on_sample = on_sample
         self._supervisor = asyncio.create_task(self._supervise(database))
 
     async def stop(self) -> None:
         self._stopping = True
+        self._on_sample = None
+        self._local_aliases.clear()
         pending = [*self._tasks.values(), *(task for task in (self._local_task, self._supervisor) if task is not None)]
         for task in pending:
             task.cancel()
@@ -266,13 +278,23 @@ class NvitopManager:
         self._history.pop(alias, None)
         self._errors.pop(alias, None)
 
+    async def _notify_sample(self, alias: str, payload: Dict[str, Any]) -> None:
+        callback = self._on_sample
+        if callback is None or self._stopping:
+            return
+        await callback(alias, payload)
+
     async def _supervise(self, database: Any) -> None:
         while True:
             payload = database.latest_snapshot()
             candidates = [node for node in (payload or {}).get("nodes") or [] if _monitorable(node)]
-            self._local_enabled = any(is_local(node) for node in candidates)
+            self._local_aliases = {str(node["alias"]) for node in candidates if is_local(node)}
+            self._local_enabled = bool(self._local_aliases)
             if self._local_enabled and (self._local_task is None or self._local_task.done()):
                 self._local_task = asyncio.create_task(self._loop_local())
+            if self._local_cache is not None:
+                for alias in list(self._local_aliases):
+                    await self._notify_sample(alias, self._local_cache)
             online = {str(node["alias"]): node for node in candidates if not is_local(node)}
             offline = self._tasks.keys() - online.keys()
             if offline:
@@ -286,6 +308,9 @@ class NvitopManager:
                 await asyncio.gather(*(self._close_remote(alias) for alias in offline))
             for node in online.values():
                 self.ensure(node)
+                cached = self._cache.get(str(node["alias"]))
+                if cached is not None:
+                    await self._notify_sample(str(node["alias"]), cached)
             await asyncio.sleep(_SYNC_S)
 
     def ensure(self, node: Dict[str, Any]) -> None:
@@ -343,11 +368,13 @@ class NvitopManager:
             self._local_error = None
             if self._local_recovered is not None and not self._local_recovered.done():
                 self._local_recovered.set_result(None)
+        for alias in list(self._local_aliases):
+            await self._notify_sample(alias, payload)
 
     async def sample_local(self, node: Mapping[str, Any], *, only_if_empty: bool = False) -> Dict[str, Any]:
         alias = str(node["alias"])
-        if not is_local(node):
-            raise ValueError(f"{alias} 不是本机节点")
+        if not is_local(node) or is_ignored_alias(alias):
+            raise ValueError(f"{alias} 不是可采样的本机节点")
         await self._refresh_local(only_if_empty=only_if_empty)
         payload = self.cached(alias, local=True)
         assert payload is not None
@@ -375,6 +402,7 @@ class NvitopManager:
         history = self._history.setdefault(alias, deque())
         self._append_history(history, payload)
         self._errors.pop(alias, None)
+        await self._notify_sample(alias, payload)
         return {**payload, "samples": list(history)}
 
     async def run_text(self, node: Dict[str, Any]) -> str:
@@ -383,8 +411,7 @@ class NvitopManager:
     async def run_script(
         self, node: Dict[str, Any], script: str, timeout_s: float = _TIMEOUT_S
     ) -> str:
-        alias = str(node["alias"])
-        return await self._run(alias, script, is_local(node), timeout_s=timeout_s)
+        return await self._run(_target_alias(node), script, is_local(node), timeout_s=timeout_s)
 
     async def _loop(self, alias: str) -> None:
         while True:

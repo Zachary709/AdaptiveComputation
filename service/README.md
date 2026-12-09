@@ -112,14 +112,15 @@ devices can reach the service through `tailscale serve`:
   using the same handles. Responses include `sampling: "nvml"`, CPU and RAM,
   and `processes: []`; `nvml_read_ms` measures the four GPU queries for that node.
 - `GET /nodes/{alias}/nvitop/text?refresh=1` — one-shot nvitop output including
-  process details. A request without `refresh=1` returns HTTP 503 and does not
-  run nvitop.
+  process details. A request without `refresh=1` does not run nvitop.
 - `GET /nodes/{alias}/gpu-state` — per-GPU `idle` or `occupied` state; `idle`
   means every available sample in the last 30 seconds used at most 1 GiB of GPU
   memory. Local requests reuse the NVML history and take one sample only if
   the cache is empty. An unavailable local sampler returns HTTP 503; inventory
   data is not used in place of a live state.
 - `POST /inventory/refresh`, `GET /jobs/{id}`
+- `POST /inventory/recheck-disconnected` — 手动检测当前断连设备，返回可通过
+  `GET /jobs/{id}` 查询的任务；重复点击复用正在运行的检测任务
 - `GET /environments`, `POST /environments`
 - `GET /allocations`, `POST /allocations`, `DELETE /allocations/{alias}/{gpu}`
 - `POST /plans` — create a plan with `name`, `owner`, `scope` (`static` or
@@ -143,11 +144,27 @@ devices can reach the service through `tailscale serve`:
 telemetry every five seconds. `GET /nvitop/{alias}` serves the terminal view.
 Terminal pages only read full GPU and process details when **刷新** is clicked.
 
-常规定时采集、首次启动时的采集和环境报告复核不运行 `nvidia-smi`。GPU 清单、驱动版本及备用 GPU 样本沿用最近一次完整采集，并保留该次采集时间。只在服务器本地时间每天 03:00 自动进行含 `nvidia-smi` 的完整采集；显式调用 `POST /api/v1/inventory/refresh` 仍可手动完整采集。
+网页的快照事件流在网络异常、正常断流或服务重启后自动重连，连接恢复后重新读取快照
+并清除断连提示。页面重新可见或网络恢复时会重建订阅，页面卸载后停止连接和重试。
+权限错误或无效事件数据会直接显示错误。服务端使用标准 SSE 组件发送保活注释，并在
+收到 Uvicorn 停机通知后按原有检查周期结束事件流，不等待应用的 lifespan 关闭阶段。
+
+常规定时采集、首次启动时的采集和断连重检不运行 `nvidia-smi`。GPU 清单、驱动版本及备用 GPU 样本沿用最近一次完整采集，并保留该次采集时间。只在服务器本地时间每天 03:00 自动进行含 `nvidia-smi` 的完整采集；显式调用 `POST /api/v1/inventory/refresh` 仍可手动完整采集。
 
 本机在服务进程内使用专用线程，远端使用一条 SSH 采样连接和已有 nvitop 的 Python 环境（需要 `psutil` 和 `nvidia-ml-py`）。采样程序随 SSH 连接断开或空闲超时而退出，不在远端写文件。健康运行时每个会话只初始化一次 NVML 并缓存设备句柄。实时采样只读利用率、显存、温度、功率及 CPU、内存，不枚举 GPU 进程。GPU 曲线和空闲判定使用 NVML v2 的 `used`，不计入驱动预留显存。
 
 采样失败时清除节点缓存和历史；会话失效时先释放旧句柄，下次采样重建会话。相同的连续错误只记录一次。本机后台从 5 秒开始退避重试，最长等待 60 秒，成功后恢复 5 秒采样。`?refresh=1` 或本机缺少样本时的 GPU 状态查询可立即重试。服务不修改 Persistence Mode。
+
+定时采集和 nvitop 监控跳过已断连设备。点击设备选择区的“重新检测断连设备”后，
+服务仅检测当前断连设备，保留正常设备的已有结果。检测完成后看板更新设备状态；
+仍然断连的设备留待下一次手动检测。若旧采集进程尚未退出，本次检测保留暂停状态，
+不会启动新的硬件查询。
+
+设备通过 FRP 保持在线时，正常采集周期继续检查其 Tailscale 入口。若该入口因旧采集
+进程清理未确认而暂停，服务先验证记录的旧进程组已退出，再恢复 Tailscale 采集。
+Tailscale 采集成功后自动优先使用该连接，实时 nvitop 监控跟随新快照切换；检查或采集
+失败时继续使用可用的 FRP 入口。此恢复流程不扫描整体断连的设备，也不直接清除未确认
+的进程清理暂停状态。
 
 ## 库存历史与磁盘空间
 
@@ -164,5 +181,23 @@ uv run python -m pytest -q service/tests
 
 `test_local_nvitop.py` 使用真实本机清单和临时 SQLite 数据库。设置 `ADAPTIVE_TEST_REAL_GPU=1`
 可在已安装 nvitop 的 NVIDIA 主机上验证常驻 NVML、缓存、规划申请和按需进程查看，不写入运行中服务的数据库。
+
+`test_route_recovery_live.py` 使用真实快照和 SSH 配置执行只读采集验证，默认跳过。
+设置 `ADAPTIVE_ROUTE_RECOVERY_SNAPSHOT` 为真实 FRP 在线设备快照的路径，并通过
+`ADAPTIVE_ROUTE_RECOVERY_ALIAS` 明确指定待验证设备的 SSH 主别名后，可单独运行该测试。
+该测试检查恢复标志和实际连接选择，不修改网络配置或生产服务的暂停状态。
+
+事件流生命周期测试使用真实 Uvicorn 子进程、SQLite 数据库和 HTTP 连接，检查保活、
+多条活动连接的停机收尾。前端连接测试使用真实 Chromium 与本机服务，检查正常断流、
+TCP 中断、服务恢复及取消订阅，不替换网络实现或构造设备数据：
+
+```bash
+mkdir -p .work/browser-tests/tmp .work/browser-tests/cache
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.work/browser-tests/browsers"
+export TMPDIR="$PWD/.work/browser-tests/tmp"
+export XDG_CACHE_HOME="$PWD/.work/browser-tests/cache"
+node service/frontend/node_modules/playwright/cli.js install chromium --only-shell
+npm --prefix service/frontend run test:connections
+```
 
 Inventory field details are in [`references/inventory-schema.md`](references/inventory-schema.md).

@@ -44,6 +44,7 @@ export function PlanBoard({ nodes }: { nodes: NodeDocument[] }) {
   const [name, setName] = useState("");
   const [scope, setScope] = useState("static");
   const [selection, setSelection] = useState<Record<string, Set<number>>>({});
+  const [editingDevices, setEditingDevices] = useState<Record<string, Set<number>>>({});
 
   const load = useCallback(async () => {
     try {
@@ -66,6 +67,7 @@ export function PlanBoard({ nodes }: { nodes: NodeDocument[] }) {
     setName("");
     setScope("static");
     setSelection({});
+    setEditingDevices({});
     setError("");
     setFormOpen(true);
   }
@@ -77,10 +79,15 @@ export function PlanBoard({ nodes }: { nodes: NodeDocument[] }) {
       current.add(device.gpu_index);
       next[device.alias] = current;
     }
+    const initial: Record<string, Set<number>> = {};
+    for (const [alias, indices] of Object.entries(next)) {
+      initial[alias] = new Set(indices);
+    }
     setEditingId(plan.plan_id);
     setName(plan.name);
     setScope(plan.scope || "static");
     setSelection(next);
+    setEditingDevices(initial);
     setError("");
     setFormOpen(true);
   }
@@ -91,6 +98,7 @@ export function PlanBoard({ nodes }: { nodes: NodeDocument[] }) {
     setName("");
     setScope("static");
     setSelection({});
+    setEditingDevices({});
   }
 
   function toggleGpu(alias: string, index: number) {
@@ -203,27 +211,79 @@ export function PlanBoard({ nodes }: { nodes: NodeDocument[] }) {
           ) : (
             <div className="plan-device-list">
               {nodes.map((node) => {
-                const devices = node.hardware?.gpu?.devices ?? [];
+                const known = new Map(
+                  (node.hardware?.gpu?.devices ?? []).map((device) => [
+                    device.index,
+                    device,
+                  ])
+                );
+                const indices = [
+                  ...new Set([
+                    ...known.keys(),
+                    ...(editingDevices[node.alias] ?? []),
+                    ...(selection[node.alias] ?? []),
+                  ]),
+                ].sort((left, right) => left - right);
                 return (
                   <div className="plan-device" key={node.alias}>
                     <strong>{shortNodeName(node.alias)}</strong>
                     <div className="plan-gpu-list">
-                      {devices.map((device) => (
-                        <label key={device.index}>
-                          <input
-                            type="checkbox"
-                            checked={
-                              selection[node.alias]?.has(device.index) ?? false
-                            }
-                            onChange={() => toggleGpu(node.alias, device.index)}
-                          />
-                          GPU{device.index} {shortGpuName(device.name)}
-                        </label>
-                      ))}
+                      {indices.map((index) => {
+                        const device = known.get(index);
+                        return (
+                          <label key={index}>
+                            <input
+                              type="checkbox"
+                              checked={selection[node.alias]?.has(index) ?? false}
+                              onChange={() => toggleGpu(node.alias, index)}
+                            />
+                            GPU{index}{" "}
+                            {device ? shortGpuName(device.name) : "未采集"}
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
                 );
               })}
+              {[
+                ...new Set([
+                  ...Object.keys(editingDevices),
+                  ...Object.keys(selection),
+                ]),
+              ]
+                .filter((alias) => !nodes.some((node) => node.alias === alias))
+                .sort((left, right) =>
+                  shortNodeName(left).localeCompare(shortNodeName(right))
+                )
+                .map((alias) => {
+                  const indices = [
+                    ...new Set([
+                      ...(editingDevices[alias] ?? []),
+                      ...(selection[alias] ?? []),
+                    ]),
+                  ].sort((left, right) => left - right);
+                  if (indices.length === 0) {
+                    return null;
+                  }
+                  return (
+                    <div className="plan-device" key={alias}>
+                      <strong>{shortNodeName(alias)}</strong>
+                      <div className="plan-gpu-list">
+                        {indices.map((index) => (
+                          <label key={index}>
+                            <input
+                              type="checkbox"
+                              checked={selection[alias]?.has(index) ?? false}
+                              onChange={() => toggleGpu(alias, index)}
+                            />
+                            GPU{index} 离线/未采集
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
             </div>
           )}
           <div className="plan-actions">

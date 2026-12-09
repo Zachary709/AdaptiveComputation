@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" />
+  <title>事件流连接验证</title>
+  <output id="status">connecting</output>
+  <script type="module">
+    import { subscribeSnapshots } from "/src/api.ts";
+
+    const state = { status: "connecting", error: "", snapshots: [], transitions: [] };
+    const stop = subscribeSnapshots(
+      (id) => state.snapshots.push(id),
+      (status) => {
+        state.status = status.state;
+        state.error = status.state === "connected" ? "" : String(status.error);
+        state.transitions.push(status.state);
+        document.querySelector("#status").textContent = state.status;
+      },
+    );
+    window.snapshotStream = { state, stop };
+  </script>
+</html>

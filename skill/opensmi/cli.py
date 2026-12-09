@@ -871,7 +871,7 @@ def _prune_plan_cache(cache: Dict[str, Any]) -> None:
     cache["entries"] = dict(ordered[:PLAN_CACHE_LIMIT])
 
 
-def _run_claimed(
+def _run_submitted_plan(
     client: ServiceClient,
     plan_id: str,
     plan_path: Path,
@@ -900,14 +900,8 @@ def _run_claimed(
     try:
         return _cmd_run(run_args, state_dir=state_dir)
     finally:
-        try:
-            client.release_plan(plan_id)
-        except ServiceError as exc:
-            if exc.status != 404:
-                print(
-                    f"warning: could not release plan {plan_id}: {exc}",
-                    file=sys.stderr,
-                )
+        if not args.dry_run:
+            _release_quiet(client, plan_id)
 
 
 def _remember_selected_plan(
@@ -932,53 +926,6 @@ def _remember_selected_plan(
     _save_plan_cache(cache_path, cache)
 
 
-def _submit_dry_run(
-    args: argparse.Namespace,
-    *,
-    client: ServiceClient,
-    manifest: Mapping[str, Any],
-    user: str,
-    key: str,
-    state_dir: Path,
-    plan_path: Path,
-    output_path: Path,
-) -> int:
-    if not args.refresh_plan and plan_path.is_file():
-        plan = load_plan(plan_path)
-        print(f"plan: {plan_path} (cached)")
-    else:
-        snapshot = _resolve_snapshot(args, state_dir=state_dir)
-        plan = _build_plan(
-            client,
-            snapshot,
-            manifest,
-            user=user,
-            max_snapshot_age=int(args.max_snapshot_age),
-            ignore_allocations=bool(args.ignore_allocations),
-            allow_unallocated=not bool(args.strict_allocations),
-            gpu_state=str(args.gpu_state),
-        )
-        save_plan(plan_path, plan)
-        print(f"plan: {plan_path} (new)")
-    run_args = argparse.Namespace(
-        plan=str(plan_path),
-        artifact_cache=args.artifact_cache,
-        output=str(output_path),
-        task=args.task,
-        mode=str(args.mode),
-        timeout=int(args.timeout),
-        dry_run=True,
-        skip_preflight=bool(args.skip_preflight),
-        allow_snapshot_change=False,
-        reserve=False,
-        reserve_target=args.reserve_target,
-        allocation_ttl=str(args.allocation_ttl),
-        json=bool(args.json),
-        server=args.server,
-    )
-    return _cmd_run(run_args, state_dir=state_dir)
-
-
 def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
     manifest_path = Path(args.manifest).expanduser().resolve()
     state_dir = _submit_state_dir(args, state_dir, manifest_path)
@@ -991,24 +938,13 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
     client = _client(args, state_dir=state_dir)
     target = str(args.reserve_target or user)
     ttl = str(args.allocation_ttl)
-    plan_path = state_dir / "plans" / f"{key}.json"
+    plan_name = f"{key}.preview.json" if args.dry_run else f"{key}.json"
+    plan_path = state_dir / "plans" / plan_name
     output_path = (
         Path(args.output).expanduser().resolve()
         if args.output
-        else state_dir / f"result-{key}.json"
+        else state_dir / (f"preview-{key}.json" if args.dry_run else f"result-{key}.json")
     )
-
-    if args.dry_run:
-        return _submit_dry_run(
-            args,
-            client=client,
-            manifest=manifest,
-            user=user,
-            key=key,
-            state_dir=state_dir,
-            plan_path=plan_path,
-            output_path=output_path,
-        )
 
     failures: List[str] = []
     tried: set = set()
@@ -1024,18 +960,32 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
                 failures.append(f"plan {plan_id} no longer exists")
                 return None
             raise
-        try:
-            claim = client.claim_plan(
-                plan_id, target=target, ttl=ttl, task_id=args.task
-            )
-        except ServiceError as exc:
-            if exc.status != 409:
-                raise
-            failures.append(f"plan {plan_id}: {_claim_text(exc)}")
-            return None
-        devices = claim.get("devices") or detail.get("devices") or []
+        if args.dry_run:
+            status = str(detail.get("status") or "")
+            holder = str(detail.get("claimed_by") or "")
+            if status in {"paused", "invalid"} or (
+                status == "in_use" and holder and holder != target
+            ):
+                failures.append(
+                    f"plan {plan_id}: {status}"
+                    + (f" (held by {holder})" if holder else "")
+                )
+                return None
+            devices = detail.get("devices") or []
+        else:
+            try:
+                claim = client.claim_plan(
+                    plan_id, target=target, ttl=ttl, task_id=args.task
+                )
+            except ServiceError as exc:
+                if exc.status != 409:
+                    raise
+                failures.append(f"plan {plan_id}: {_claim_text(exc)}")
+                return None
+            devices = claim.get("devices") or detail.get("devices") or []
         if not devices:
-            _release_quiet(client, plan_id)
+            if not args.dry_run:
+                _release_quiet(client, plan_id)
             failures.append(f"plan {plan_id} has no devices")
             return None
         try:
@@ -1045,7 +995,7 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
             )
             if problems:
                 raise PlanningError(
-                    "claimed devices are no longer usable: "
+                    "registered plan devices are not usable: "
                     + "; ".join(problems[:8])
                 )
             plan = _build_plan(
@@ -1054,27 +1004,29 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
                 manifest,
                 user=user,
                 max_snapshot_age=int(args.max_snapshot_age),
-                ignore_allocations=True,
-                allow_unallocated=True,
+                ignore_allocations=bool(args.ignore_allocations) if args.dry_run else True,
+                allow_unallocated=not bool(args.strict_allocations) if args.dry_run else True,
                 gpu_state=str(args.gpu_state),
             )
         except (SnapshotError, ServiceError, PlanningError) as exc:
-            _release_quiet(client, plan_id)
+            if not args.dry_run:
+                _release_quiet(client, plan_id)
             failures.append(f"plan {plan_id} is infeasible: {exc}")
             return None
-        plan["server_plan_id"] = plan_id
+        plan["preview_plan_id" if args.dry_run else "server_plan_id"] = plan_id
         save_plan(plan_path, plan)
-        _remember_selected_plan(
-            cache_path,
-            cache,
-            key,
-            manifest_path=manifest_path,
-            plan_path=plan_path,
-            plan_id=plan_id,
-        )
+        if not args.dry_run:
+            _remember_selected_plan(
+                cache_path,
+                cache,
+                key,
+                manifest_path=manifest_path,
+                plan_path=plan_path,
+                plan_id=plan_id,
+            )
         print(f"plan: {plan_path} ({plan_id})")
         try:
-            code = _run_claimed(
+            code = _run_submitted_plan(
                 client,
                 plan_id,
                 plan_path,
@@ -1084,14 +1036,16 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
                 state_dir=state_dir,
             )
         except SnapshotError as exc:
-            _invalidate_plan_cache(cache_path, cache, key, f"preflight: {exc}")
-            print(f"plan invalidated: {exc}", file=sys.stderr)
+            if not args.dry_run:
+                _invalidate_plan_cache(cache_path, cache, key, f"preflight: {exc}")
+                print(f"plan invalidated: {exc}", file=sys.stderr)
             raise
         except Exception as exc:
-            _invalidate_plan_cache(cache_path, cache, key, f"dispatch: {exc}")
+            if not args.dry_run:
+                _invalidate_plan_cache(cache_path, cache, key, f"dispatch: {exc}")
             raise
 
-        if code != 0:
+        if code != 0 and not args.dry_run:
             reasons = _result_reasons(output_path)
             environment_only = bool(reasons) and all(
                 reason == "environment_mismatch" for reason in reasons
@@ -1126,12 +1080,13 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
             code = attempt(cached_id)
             if code is not None:
                 return code
-            _invalidate_plan_cache(
-                cache_path,
-                cache,
-                key,
-                failures[-1] if failures else "cached plan unavailable",
-            )
+            if not args.dry_run:
+                _invalidate_plan_cache(
+                    cache_path,
+                    cache,
+                    key,
+                    failures[-1] if failures else "cached plan unavailable",
+                )
 
     try:
         listing = client.plans()
@@ -1156,7 +1111,7 @@ def _cmd_submit(args: argparse.Namespace, *, state_dir: Path) -> int:
         if code is not None:
             return code
 
-    print("no registered plan can be claimed for this manifest:", file=sys.stderr)
+    print("no registered plan is feasible for this manifest:", file=sys.stderr)
     for reason in failures:
         print(f"  {reason}", file=sys.stderr)
     print(

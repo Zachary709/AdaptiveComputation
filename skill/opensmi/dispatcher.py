@@ -611,8 +611,10 @@ async def _execute_task(
                     disk_path=str(item.get("disk_path") or ""),
                     data_path=str(item.get("data_path") or ""),
                     model_path=str(item.get("model_path") or ""),
-                    max_gpu_utilization_percent=float(
-                        task.get("max_gpu_utilization_percent") or 5
+                    max_gpu_utilization_percent=(
+                        None
+                        if task.get("max_gpu_utilization_percent") is None
+                        else float(task["max_gpu_utilization_percent"])
                     ),
                     min_gpu_free_memory_mib=int(
                         task.get("min_gpu_free_memory_mib") or 0
@@ -682,8 +684,10 @@ async def _execute_task(
                     disk_path=storage_paths.get(alias, ""),
                     data_path=data_paths.get(alias, ""),
                     model_path=model_paths.get(alias, ""),
-                    max_gpu_utilization_percent=float(
-                        task.get("max_gpu_utilization_percent") or 5
+                    max_gpu_utilization_percent=(
+                        None
+                        if task.get("max_gpu_utilization_percent") is None
+                        else float(task["max_gpu_utilization_percent"])
                     ),
                     min_gpu_free_memory_mib=int(
                         task.get("min_gpu_free_memory_mib") or 0

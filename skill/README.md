@@ -52,9 +52,18 @@ For a first review, inspect the registered plan and request a local preview:
 ```bash
 "$SKILL_DIR/scripts/adaptive-runner" plans list
 "$SKILL_DIR/scripts/adaptive-runner" plans show --id ID
-"$SKILL_DIR/scripts/adaptive-runner" submit .adaptive-computation/tasks.json \
-  --dry-run --json
+"$SKILL_DIR/scripts/adaptive-runner" --server "$ADAPTIVE_SERVER" \
+  submit .adaptive-computation/tasks.json --plan-id ID --dry-run --json
 ```
+
+The preview reads that registered plan's current devices and queries GPU state
+only on its nodes. It checks the entire device set without claiming or
+releasing a plan, performing workload SSH work, or updating the execution
+cache. An explicit `--plan-id` overrides the cached selection and never falls
+back to another plan. Without it, the cached plan id and then registered plans
+in ascending device count are considered. Previews use separate
+`*.preview.json` files with `preview_plan_id` and no service claim; old plan
+files do not replace the current registered device list.
 
 The local `plan` command is an offline review tool for a service outage. Its
 output has no service claim and is never executed.

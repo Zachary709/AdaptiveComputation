@@ -2,18 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import re
 import shlex
 import socket
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 import psutil
 
 from .models import NodeConfig
-from .processes import ProcessCleanupError, RUNNER_SOURCE, run_managed
+from .processes import ProcessCleanupError, RUNNER_SOURCE, recover_managed_target, run_managed
 
 
 def _local_addresses() -> Set[str]:
@@ -180,6 +181,27 @@ async def ssh_run(
     stdout = stdout_b.decode("utf-8", errors="replace")
     stderr = stderr_b.decode("utf-8", errors="replace")
     return rc, stdout, stderr
+
+
+async def recover_node(node: NodeConfig, *, timeout_s: int) -> None:
+    if is_local_node(node):
+        await recover_managed_target("local")
+        return
+
+    async def checker(groups: List[int]) -> bool:
+        rc, stdout, stderr = await ssh_run(
+            replace(node, address=node.alias),
+            ["python3", "-u", "-c", RUNNER_SOURCE, "--check", *map(str, groups)],
+            timeout_s=timeout_s,
+        )
+        if rc != 0:
+            raise SSHRunError(stderr.strip() or f"进程组检查退出码 {rc}")
+        result = json.loads(stdout)
+        if type(result.get("cleaned")) is not bool:
+            raise RuntimeError("远端未返回有效的进程组检查结果")
+        return result["cleaned"]
+
+    await recover_managed_target(f"ssh:{node.alias}", checker=checker)
 
 
 async def ssh_run_with_retry(

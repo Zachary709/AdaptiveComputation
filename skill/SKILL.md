@@ -253,12 +253,22 @@ reads `server` from `local.json`. Do not use a public address or plain HTTP.
    ```bash
    "$SKILL_DIR/scripts/adaptive-runner" plans list
    "$SKILL_DIR/scripts/adaptive-runner" plans show --id ID
-   "$SKILL_DIR/scripts/adaptive-runner" submit .adaptive-computation/tasks.json \
-     --server "$ADAPTIVE_SERVER" --dry-run --json
+   "$SKILL_DIR/scripts/adaptive-runner" --server "$ADAPTIVE_SERVER" \
+     submit .adaptive-computation/tasks.json --plan-id ID --dry-run --json
    ```
 
-   `plans show` prints the registered device set. `submit --dry-run` claims no
-   plan, builds a local preview, performs no SSH work, and refuses to execute.
+   `plans show` prints the registered device set. `submit --dry-run` uses the
+   same registered-plan selection order as execution. An explicit `--plan-id`
+   is used exclusively; without it, the cached plan id is considered first,
+   then the remaining registered plans in ascending device count. It reads
+   the selected plan's current devices, checks every device, and queries GPU
+   state only on those nodes.
+
+   A preview makes no claim, releases no plan, performs no workload SSH work,
+   and does not update the execution cache. It writes a separate
+   `*.preview.json` with `preview_plan_id` and no `server_plan_id`; an older
+   execution or preview file never substitutes for the current registered
+   device list. The preview cannot be executed through `run`.
 
    The local `plan` command remains an offline review tool for a service
    outage:
@@ -274,11 +284,11 @@ reads `server` from `local.json`. Do not use a public address or plain HTTP.
 
    The planner reads each GPU's state from the service. The service reports
    `idle` only when every available sample in the last 30 seconds used at
-   most 1 GiB of GPU memory, and `occupied` otherwise. Used memory from NVML
-   v2 excludes memory reserved by the driver. The service host takes a sample
-   on demand only if its resident cache is empty. A single sample does not
-   establish continuous idleness. A graphics process does not count as busy
-   by itself. Planning fails when the service cannot return a state.
+   most 1 GiB of GPU memory, and `occupied` otherwise. The service host uses
+   its resident NVML history, taking a sample on demand only if the cache
+   is empty. Reserved driver memory is excluded from local used memory.
+   A graphics process does not count as busy by itself. Planning fails when
+   the service cannot return a state.
    Use `--gpu-state snapshot` only for offline review, which falls back
    to the snapshot's process fields. `--inspect` prints each candidate node's
    registered paths and the top-level data and model directories. Use

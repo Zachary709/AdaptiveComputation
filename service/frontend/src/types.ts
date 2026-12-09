@@ -134,6 +134,14 @@ export interface Snapshot {
   collector?: Record<string, unknown>;
 }
 
+export interface InventoryJob {
+  id: string;
+  status: "running" | "succeeded" | "failed";
+  error: string | null;
+  checked?: number;
+  recovered?: number;
+}
+
 export interface Allocation {
   alias: string;
   gpu_index: number;

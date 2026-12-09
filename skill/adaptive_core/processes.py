@@ -4,19 +4,54 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import sys
 from importlib.resources import files
-from typing import Dict, List, Optional, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 
 logger = logging.getLogger(__name__)
 _BLOCKED: Dict[str, str] = {}
+_BLOCKED_GROUPS: Dict[str, Set[int]] = {}
 _CLEANING: Dict[str, set] = {}
 RUNNER_SOURCE = files(__name__.rpartition(".")[0]).joinpath("managed_runner.py").read_text(encoding="utf-8")
 
 
 class ProcessCleanupError(RuntimeError):
     pass
+
+
+async def recover_managed_target(
+    target: str, *, checker: Optional[Callable[[List[int]], Awaitable[bool]]] = None,
+) -> None:
+    while _CLEANING.get(target):
+        results = await asyncio.shield(asyncio.gather(*list(_CLEANING[target]), return_exceptions=True))
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, ProcessCleanupError):
+                raise result
+    if target not in _BLOCKED:
+        return
+    groups = set(_BLOCKED_GROUPS.get(target, set()))
+    if not groups:
+        raise ProcessCleanupError(f"{target} 缺少旧采集进程组标识，无法确认清理状态")
+    if checker is None:
+        cleaned = True
+        for group in groups:
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                continue
+            cleaned = False
+    else:
+        cleaned = await checker(sorted(groups))
+    if not cleaned:
+        raise ProcessCleanupError(f"{target} 旧采集进程组尚未退出，本次没有启动新的采集")
+    remaining = _BLOCKED_GROUPS.get(target, set()) - groups
+    if remaining:
+        _BLOCKED_GROUPS[target] = remaining
+        raise ProcessCleanupError(f"{target} 还有未确认清理的采集进程组")
+    _BLOCKED_GROUPS.pop(target, None)
+    _BLOCKED.pop(target, None)
 
 
 async def wait_managed_target(target: str) -> None:
@@ -39,10 +74,11 @@ async def run_managed(
         stderr=asyncio.subprocess.PIPE, start_new_session=True,
     )
     armed = False
+    group_id: Optional[int] = None
     stderr_task = asyncio.create_task(proc.stderr.read())
 
     async def exchange() -> dict:
-        nonlocal armed
+        nonlocal armed, group_id
         ready = await proc.stdout.readline()
         if not ready:
             await proc.wait()
@@ -52,8 +88,14 @@ async def run_managed(
             raise RuntimeError("采集监督器未确认就绪")
         request = {"argv": argv, "timeout": timeout_s,
                    "stdin": base64.b64encode(stdin_bytes).decode("ascii") if stdin_bytes is not None else None}
-        armed = True
         proc.stdin.write((json.dumps(request) + "\n").encode("utf-8"))
+        await proc.stdin.drain()
+        started = json.loads(await proc.stdout.readline())
+        group_id = started.get("pgid")
+        if started.get("started") is not True or type(group_id) is not int or group_id <= 1:
+            raise RuntimeError("采集监督器未返回有效的进程组")
+        armed = True
+        proc.stdin.write(b"G")
         await proc.stdin.drain()
         data = await proc.stdout.read()
         await proc.wait()
@@ -84,6 +126,8 @@ async def run_managed(
         if armed and (result is None or result.get("cleaned") is not True):
             message = f"{target} 采集进程清理未确认，已暂停该目标后续采集"
             _BLOCKED[target] = message
+            if group_id is not None:
+                _BLOCKED_GROUPS.setdefault(target, set()).add(group_id)
             logger.critical(message)
         if proc.returncode is None:
             proc.kill()

@@ -63,7 +63,7 @@ class RemoteExecutionContext:
     disk_path: str = ""
     data_path: str = ""
     model_path: str = ""
-    max_gpu_utilization_percent: float = 5.0
+    max_gpu_utilization_percent: Optional[float] = None
     min_gpu_free_memory_mib: int = 0
 
 
@@ -88,7 +88,7 @@ class PreflightCheck:
     target_gpu_indices: Optional[List[int]] = None
     command_to_validate: Optional[str] = None
     node_config: Optional[NodeConfig] = None  # Required for actual SSH operations
-    max_gpu_utilization_percent: float = 5.0
+    max_gpu_utilization_percent: Optional[float] = None
     min_gpu_free_memory_mib: int = 0
 
     def __post_init__(self):

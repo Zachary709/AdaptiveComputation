@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from adaptive_core.processes import run_managed
 from adaptive_core.models import NodeConfig, node_config_from_inventory_node
-from adaptive_core.sshutil import SSHRunError, is_local_node, ssh_bash_script
+from adaptive_core.sshutil import SSHRunError, is_local_node, recover_node, ssh_bash_script
 from adaptive_core.state import now_kst_iso
 
 
@@ -308,7 +308,16 @@ _SERVICE_DOMAINS = {
     "sourceforge.net",
 }
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-_IGNORED_ALIASES = frozenset({"win", "honor-win", "phone"})
+_IGNORED_ALIASES = frozenset({
+    "win", "honor-win", "phone",
+    "mac", "zdw-macbook",
+    "aliyun-cd", "aliyun-kr", "derp-cd", "zdw-derp-server",
+    "zwt-derp-server",
+})
+
+
+def is_ignored_alias(alias: str) -> bool:
+    return alias in _IGNORED_ALIASES or alias.removesuffix("-frp") in _IGNORED_ALIASES
 
 
 def _b64_text(value: Any) -> str:
@@ -766,12 +775,15 @@ async def collect_node_inventory(
     max_retries: int = 2,
     benchmark: bool = False,
     benchmark_command: str = "",
+    recover: bool = False,
     collect_gpu: bool = True,
 ) -> Dict[str, Any]:
     """Collect one node.  Failures become data, so other nodes still refresh."""
 
     doc = _empty_node_document(node)
     try:
+        if recover:
+            await recover_node(node, timeout_s=timeout_s)
         configured_benchmark = benchmark_command or str(getattr(node, "benchmark_command", "") or "")
         if not benchmark:
             configured_benchmark = ""
@@ -822,6 +834,15 @@ def _document_aliases(node: Mapping[str, Any]) -> set:
     return aliases - {""}
 
 
+def _needs_preferred_recovery(node: NodeConfig, previous: Mapping[str, Any]) -> bool:
+    connection = previous.get("connection") or {}
+    return bool(
+        previous.get("reachable") and not previous.get("stale")
+        and (connection.get("channel") or previous.get("channel")) == "frp"
+        and node_channel(node) == "tailscale"
+    )
+
+
 def _canonical_alias(items: Sequence[Tuple[NodeConfig, Dict[str, Any]]]) -> str:
     pairs = [(node.alias, node_channel(node)) for node, _ in items]
     for channel in ("tailscale", "direct", "frp", "local"):
@@ -869,8 +890,8 @@ def _merge_device_group(
     channel = node_channel(chosen_node)
     merged = dict(chosen_doc)
     merged["alias"] = canonical
-    merged["mac"] = next((str(doc.get("mac")) for _, doc in items if doc.get("mac")), None)
-    merged["hostname"] = next(
+    merged["mac"] = chosen_doc.get("mac") or next((str(doc.get("mac")) for _, doc in items if doc.get("mac")), None)
+    merged["hostname"] = chosen_doc.get("hostname") or next(
         (str(doc.get("hostname")) for _, doc in items if doc.get("hostname")), None
     )
     merged["channel"] = channel
@@ -910,17 +931,14 @@ def _merge_devices(
             if recorded_mac:
                 doc = dict(doc)
                 doc["mac"] = recorded_mac
-        keys: List[str] = []
+        endpoint = json.dumps([node.address, node.port, node.user, node.identityfile, node.proxyjump])
+        keys: List[str] = [f"endpoint:{endpoint}"]
         mac = str(doc.get("mac") or "").strip().lower()
         if mac:
             keys.append(f"mac:{mac}")
         base = node.alias[:-4] if node.alias.endswith("-frp") else node.alias
         if f"{base}-frp" in aliases:
             keys.append(f"alias:{base}")
-        if not keys:
-            keys.append(
-                f"endpoint:{node.address}:{node.port}:{node.user}:{node.identityfile}"
-            )
         entries.append((node, doc, keys))
 
     parent: Dict[str, str] = {}
@@ -976,11 +994,12 @@ async def collect_inventory(
     known_aliases: Optional[Mapping[str, str]] = None,
     known_macs: Optional[Mapping[str, str]] = None,
     work_aliases: Optional[set] = None,
+    recover: bool = False,
     collect_gpu: bool = True,
 ) -> Dict[str, Any]:
     """Collect all nodes concurrently and return the complete local document."""
 
-    nodes = [node for node in nodes if node.alias not in _IGNORED_ALIASES]
+    nodes = [node for node in nodes if not is_ignored_alias(node.alias)]
     previous_by_alias = {
         alias: item for item in (previous or {}).get("nodes", [])
         for alias in _document_aliases(item)
@@ -996,6 +1015,7 @@ async def collect_inventory(
                 max_retries=max_retries,
                 benchmark=benchmark,
                 benchmark_command=benchmark_command,
+                recover=recover or _needs_preferred_recovery(node, previous_by_alias.get(node.alias, {})),
                 collect_gpu=collect_gpu,
             )
 
@@ -1150,7 +1170,7 @@ def discover_ssh_nodes(
     nodes: List[NodeConfig] = []
     seen: set[str] = set()
     for alias in aliases:
-        if alias in _IGNORED_ALIASES:
+        if is_ignored_alias(alias):
             continue
         try:
             result = subprocess.run(

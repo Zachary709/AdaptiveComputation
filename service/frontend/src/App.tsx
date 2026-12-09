@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { api, streamSnapshots } from "./api";
+import { api, subscribeSnapshots } from "./api";
 import type { Snapshot } from "./types";
 import { DeviceBoard } from "./components/DeviceBoard";
 import { DevicePicker } from "./components/DevicePicker";
@@ -10,6 +10,7 @@ import { GpuBoard } from "./components/GpuBoard";
 import { ModelBoard } from "./components/ModelBoard";
 import { PlanBoard } from "./components/PlanBoard";
 import { useNvitopMap } from "./hooks/useNvitop";
+import { useDisconnectedRecheck } from "./hooks/useDisconnectedRecheck";
 import { shortNodeName } from "./format";
 
 const SELECTED_KEY = "adaptive.selectedDevices";
@@ -34,6 +35,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [selected, setSelected] = useState<Set<string> | null>(() => loadSelection());
   const [error, setError] = useState("");
+  const [streamError, setStreamError] = useState("");
   const [eventVersion, setEventVersion] = useState(0);
 
   const loadSnapshot = useCallback(async () => {
@@ -46,22 +48,17 @@ export default function App() {
     }
   }, []);
 
+  const recheck = useDisconnectedRecheck(loadSnapshot);
+
   useEffect(() => {
     void loadSnapshot();
   }, [loadSnapshot, eventVersion]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    streamSnapshots(
-      () => setEventVersion((value) => value + 1),
-      controller.signal,
-    ).catch((caught) => {
-      if (!controller.signal.aborted) {
-        setError(String(caught));
-      }
-    });
-    return () => controller.abort();
-  }, []);
+  useEffect(() => subscribeSnapshots(
+    () => setEventVersion((value) => value + 1),
+    (status) => setStreamError(status.state === "connected" ? "" :
+      status.state === "reconnecting" ? "实时更新连接中断，正在自动重连。" : String(status.error)),
+  ), []);
 
   useEffect(() => {
     if (!snapshot) {
@@ -108,9 +105,17 @@ export default function App() {
 
   return (
     <div className="app">
-      {error ? <div className="error-banner">{error}</div> : null}
+      {streamError || error ? <div className="error-banner" role="alert">{streamError || error}</div> : null}
+      {recheck.error ? <div className="error-banner" role="alert">{recheck.error}</div> : null}
 
-      <DevicePicker nodes={orderedNodes} selected={active} onToggle={toggle} />
+      <DevicePicker
+        nodes={orderedNodes}
+        selected={active}
+        onToggle={toggle}
+        onRecheck={() => void recheck.start()}
+        rechecking={recheck.busy}
+        recheckMessage={recheck.message}
+      />
       <GpuBoard nodes={visibleNodes} live={live} />
       <DataBoard nodes={visibleNodes} />
       <ModelBoard nodes={visibleNodes} />

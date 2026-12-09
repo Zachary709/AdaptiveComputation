@@ -5,9 +5,13 @@ interface DevicePickerProps {
   nodes: NodeDocument[];
   selected: Set<string>;
   onToggle: (alias: string) => void;
+  onRecheck: () => void;
+  rechecking: boolean;
+  recheckMessage: string;
 }
 
-export function DevicePicker({ nodes, selected, onToggle }: DevicePickerProps) {
+export function DevicePicker({ nodes, selected, onToggle, onRecheck, rechecking, recheckMessage }: DevicePickerProps) {
+  const disconnected = nodes.filter((node) => node.reachable === false || node.stale).length;
   return (
     <section className="device-picker">
       {nodes.map((node) => {
@@ -38,6 +42,12 @@ export function DevicePicker({ nodes, selected, onToggle }: DevicePickerProps) {
           </button>
         );
       })}
+      <div className="device-recheck">
+        <button type="button" disabled={rechecking || disconnected === 0} onClick={onRecheck}>
+          {rechecking ? "正在检测…" : `重新检测断连设备（${disconnected}）`}
+        </button>
+        <span role="status" aria-live="polite">{recheckMessage}</span>
+      </div>
     </section>
   );
 }

@@ -92,7 +92,8 @@ def test_cancellation_during_timeout_cleanup_is_preserved(tmp_path):
                     await operation
                 await asyncio.sleep(0.02)
             child = psutil.Process(int(marker.read_text()))
-            supervisor = child.parent()
+            launcher = psutil.Process(os.getpgid(child.pid))
+            supervisor = launcher.parent()
             assert supervisor is not None
             supervisor.suspend()
             while target not in processes._CLEANING:

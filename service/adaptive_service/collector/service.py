@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import json
 import logging
 import os
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
@@ -18,9 +19,11 @@ from adaptive_core.state import get_state_dir, now_kst_iso
 from ..config import load_all_clusters
 from ..store.db import Database
 from .probe import (
+    _document_aliases,
     collect_inventory,
     collect_node_inventory,
     discover_ssh_nodes,
+    is_ignored_alias,
     node_config_from_inventory_node,
 )
 
@@ -74,7 +77,10 @@ def _default_local_node(nodes: Sequence[NodeConfig]) -> List[NodeConfig]:
     local_nodes = [node for node in selected if is_local_node(node)]
     if local_nodes:
         preferred = next((node for node in local_nodes if not node.alias.endswith("-frp")), local_nodes[0])
-        return [node for node in selected if node not in local_nodes or node is preferred]
+        local_aliases = {node.alias.removesuffix("-frp") for node in local_nodes}
+        return [node for node in selected if node is preferred or (
+            node not in local_nodes and node.alias.removesuffix("-frp") not in local_aliases
+        )]
     aliases = {node.alias for node in selected}
     alias = "local"
     suffix = 2
@@ -83,6 +89,37 @@ def _default_local_node(nodes: Sequence[NodeConfig]) -> List[NodeConfig]:
         suffix += 1
     selected.insert(0, NodeConfig(alias=alias, address="127.0.0.1", user=getpass.getuser()))
     return selected
+
+
+def _dedupe_node_configs(nodes: Sequence[NodeConfig], preferred_aliases: set) -> List[NodeConfig]:
+    selected: Dict[str, NodeConfig] = {}
+    for node in nodes:
+        settings = asdict(node)
+        settings.pop("alias")
+        key = json.dumps(settings, sort_keys=True)
+        current = selected.get(key)
+        if current is None or node.alias in preferred_aliases and current.alias not in preferred_aliases:
+            selected[key] = node
+    return list(selected.values())
+
+
+def _merge_refreshed_nodes(
+    configured: Sequence[NodeConfig], old_nodes: Sequence[Dict[str, Any]], fresh_nodes: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    pending = list(fresh_nodes)
+    merged = []
+    configured_aliases = {node.alias for node in configured}
+    for old in old_nodes:
+        aliases = _document_aliases(old)
+        replacement = next((node for node in fresh_nodes if aliases & _document_aliases(node)
+                            or old.get("mac") and old.get("mac") == node.get("mac")), None)
+        if replacement is not None:
+            if replacement in pending:
+                merged.append(replacement)
+                pending.remove(replacement)
+        elif aliases & configured_aliases:
+            merged.append(old)
+    return merged + pending
 
 
 def attach_environment_records(
@@ -135,6 +172,150 @@ def attach_environment_records(
     return attached
 
 
+def _disconnected(node: Mapping[str, Any]) -> bool:
+    return node.get("reachable") is False or bool(node.get("stale"))
+
+
+def _is_local_node_document(node: Mapping[str, Any]) -> bool:
+    connection = node.get("connection") or {}
+    return node.get("channel") == "local" or connection.get("channel") == "local"
+
+
+def _gpu_static_signature(devices: Sequence[Mapping[str, Any]]) -> List[tuple[int, str, int]]:
+    return sorted(
+        (
+            int(device["index"]),
+            str(device.get("name") or ""),
+            int(round(float(device.get("memory_total_mib") or 0))),
+        )
+        for device in devices
+        if isinstance(device, Mapping) and device.get("index") is not None
+    )
+
+
+def _needs_nvml_gpu_backfill(node: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    if not node.get("reachable") or node.get("stale"):
+        return False
+    nvml_devices = [
+        device
+        for device in (payload.get("devices") or [])
+        if isinstance(device, Mapping) and device.get("index") is not None
+    ]
+    if not nvml_devices:
+        return False
+    hardware = node.get("hardware") if isinstance(node.get("hardware"), Mapping) else {}
+    gpu = hardware.get("gpu") if isinstance(hardware.get("gpu"), Mapping) else {}
+    existing = [device for device in (gpu.get("devices") or []) if isinstance(device, Mapping)]
+    software = node.get("software") if isinstance(node.get("software"), Mapping) else {}
+    if not existing or _gpu_static_signature(existing) != _gpu_static_signature(nvml_devices):
+        return True
+    return bool(payload.get("driver_version")) and not software.get("driver_version")
+
+
+def _apply_nvml_gpu_inventory(
+    node: Dict[str, Any], payload: Mapping[str, Any], *, idle_max_memory_mib: int,
+) -> bool:
+    if not _needs_nvml_gpu_backfill(node, payload):
+        return False
+    nvml_devices = [
+        device
+        for device in (payload.get("devices") or [])
+        if isinstance(device, Mapping) and device.get("index") is not None
+    ]
+    hardware = dict(node.get("hardware") or {})
+    old_gpu = hardware.get("gpu") if isinstance(hardware.get("gpu"), Mapping) else {}
+    existing = [device for device in (old_gpu.get("devices") or []) if isinstance(device, Mapping)]
+    software = dict(node.get("software") or {})
+    driver = str(payload.get("driver_version") or "").strip() or None
+    if driver and not software.get("driver_version"):
+        software["driver_version"] = driver
+    node["software"] = software
+
+    if existing and _gpu_static_signature(existing) == _gpu_static_signature(nvml_devices):
+        if driver:
+            updated = [
+                {**device, "driver_version": device.get("driver_version") or driver}
+                for device in existing
+            ]
+            hardware["gpu"] = {**old_gpu, "devices": updated}
+            node["hardware"] = hardware
+        return True
+
+    existing_by_index = {
+        int(device["index"]): device
+        for device in existing
+        if device.get("index") is not None
+    }
+    devices: List[Dict[str, Any]] = []
+    for raw in sorted(nvml_devices, key=lambda item: int(item["index"])):
+        index = int(raw["index"])
+        prev = existing_by_index.get(index, {})
+        total = int(round(float(raw.get("memory_total_mib") or 0)))
+        used = int(round(float(raw.get("memory_used_mib") or 0)))
+        free = (
+            int(round(float(raw["memory_free_mib"])))
+            if raw.get("memory_free_mib") is not None
+            else max(0, total - used)
+        )
+        util = (
+            int(round(float(raw["utilization_percent"])))
+            if raw.get("utilization_percent") is not None
+            else None
+        )
+        temp = int(round(float(raw["temperature"]))) if raw.get("temperature") is not None else None
+        power = float(raw["power_w"]) if raw.get("power_w") is not None else None
+        available = used <= idle_max_memory_mib
+        devices.append(
+            {
+                "index": index,
+                "uuid": str(raw.get("uuid") or prev.get("uuid") or ""),
+                "name": str(raw.get("name") or prev.get("name") or ""),
+                "memory_total_mib": total,
+                "memory_used_mib": used,
+                "memory_free_mib": free,
+                "utilization_gpu_percent": util,
+                "utilization_memory_percent": prev.get("utilization_memory_percent"),
+                "temperature_c": temp,
+                "power_draw_w": power,
+                "compute_capability": prev.get("compute_capability"),
+                "sm_clock_mhz": prev.get("sm_clock_mhz"),
+                "max_sm_clock_mhz": prev.get("max_sm_clock_mhz"),
+                "power_limit_w": prev.get("power_limit_w"),
+                "driver_version": driver or prev.get("driver_version"),
+                "process_count": 0,
+                "processes": [],
+                "available": available,
+                "availability_reason": None if available else "memory_in_use",
+                "compute_efficiency": {
+                    "observed_utilization_percent": util,
+                    "benchmark_score": (prev.get("compute_efficiency") or {}).get("benchmark_score"),
+                    "sm_clock_ratio_percent": (prev.get("compute_efficiency") or {}).get("sm_clock_ratio_percent"),
+                },
+            }
+        )
+    avg_utils = [float(item["utilization_gpu_percent"]) for item in devices if item.get("utilization_gpu_percent") is not None]
+    available_indices = [int(item["index"]) for item in devices if item.get("available")]
+    hardware["gpu"] = {
+        "count": len(devices),
+        "models": sorted({str(item["name"]) for item in devices if item.get("name")}),
+        "devices": devices,
+        "available_count": len(available_indices),
+        "available_indices": available_indices,
+        "compute_efficiency": {
+            "definition": "observed utilization; benchmark_score is optional",
+            "average_utilization_percent": (sum(avg_utils) / len(avg_utils)) if avg_utils else None,
+            "benchmark_scores": dict((old_gpu.get("compute_efficiency") or {}).get("benchmark_scores") or {}),
+        },
+    }
+    node["hardware"] = hardware
+    availability = dict(node.get("availability") or {})
+    availability["gpu_indices"] = available_indices
+    node["availability"] = availability
+    # 仅回填缺失或发生硬件变化的 GPU 清单；不改变常规 observed_at 以免频繁生成快照。
+    node["gpu_observed_at"] = str(payload.get("observed_at") or node.get("observed_at") or now_kst_iso())
+    return True
+
+
 class InventoryCollector:
     def __init__(self, db: Database, settings: CollectorSettings):
         self.db = db
@@ -144,7 +325,11 @@ class InventoryCollector:
         self._lock: Optional[asyncio.Lock] = None
         self._scheduler: Optional[asyncio.Task] = None
         self._gpu_scheduler: Optional[asyncio.Task] = None
+        self._nvitop: Optional[Any] = None
         self._stopping = False
+
+    def attach_nvitop(self, nvitop: Any) -> None:
+        self._nvitop = nvitop
 
     def _get_lock(self) -> asyncio.Lock:
         if self._lock is None:
@@ -162,7 +347,10 @@ class InventoryCollector:
                 if self.settings.ssh_config.is_file()
                 else []
             )
-        selected = _default_local_node(selected)
+        selected = _dedupe_node_configs(
+            _default_local_node([node for node in selected if not is_ignored_alias(node.alias)]),
+            set(self.db.list_work_paths()),
+        )
         for node in selected:
             if not node.storage_paths:
                 node.storage_paths = list(self.settings.storage_paths)
@@ -180,11 +368,18 @@ class InventoryCollector:
                 result[node.alias] = node
         return result
 
-    def start_refresh(self, actor: str = "service", *, collect_gpu: bool = True) -> Dict[str, Any]:
+    def start_refresh(
+        self, actor: str = "service", *, disconnected_only: bool = False, collect_gpu: bool = True,
+    ) -> Dict[str, Any]:
+        kind = "inventory_recheck_disconnected" if disconnected_only else "inventory_refresh"
+        if disconnected_only:
+            for current in self._jobs.values():
+                if current["kind"] == kind and current["status"] == "running":
+                    return dict(current)
         job_id = uuid.uuid4().hex[:12]
         job = {
             "id": job_id,
-            "kind": "inventory_refresh",
+            "kind": kind,
             "status": "running",
             "started_at": now_kst_iso(),
             "finished_at": None,
@@ -202,7 +397,11 @@ class InventoryCollector:
         try:
             async with self._get_lock():
                 actor = str(job.get("actor") or "service")
-                if collect_gpu:
+                if job["kind"] == "inventory_recheck_disconnected":
+                    snapshot = await self.refresh(actor=actor, mode="disconnected", collect_gpu=False)
+                    job["checked"] = snapshot["checked"]
+                    job["recovered"] = snapshot["recovered"]
+                elif collect_gpu:
                     snapshot = await self.refresh(actor=actor)
                 else:
                     snapshot = await self.refresh(actor=actor, collect_gpu=False)
@@ -218,9 +417,23 @@ class InventoryCollector:
         job = self._jobs.get(str(job_id))
         return dict(job) if job is not None else None
 
-    async def refresh(self, actor: str = "service", *, collect_gpu: bool = True) -> Dict[str, Any]:
-        nodes = self._nodes()
+    async def refresh(
+        self, actor: str = "service", *, mode: str = "all", collect_gpu: bool = True,
+    ) -> Dict[str, Any]:
+        if mode not in {"all", "online", "disconnected"}:
+            raise ValueError(f"未知采集模式：{mode}")
+        configured = self._nodes()
         previous = self.db.latest_snapshot()
+        old_nodes = list((previous or {}).get("nodes") or [])
+        by_alias = {alias: node for node in old_nodes for alias in _document_aliases(node)}
+        if mode == "disconnected":
+            nodes = [node for node in configured if node.alias in by_alias and _disconnected(by_alias[node.alias])]
+        elif mode == "online":
+            nodes = [node for node in configured if node.alias not in by_alias or not _disconnected(by_alias[node.alias])]
+        else:
+            nodes = configured
+        if not nodes and previous is not None:
+            return {"snapshot_id": previous["snapshot_id"], "inserted": False, "checked": 0, "recovered": 0}
         known_aliases: Dict[str, str] = {}
         known_macs: Dict[str, str] = {}
         work_aliases = set(self.db.list_work_paths())
@@ -229,7 +442,8 @@ class InventoryCollector:
             mac = str(item.get("mac") or "").strip().lower()
             if not alias or not mac:
                 continue
-            known_macs[alias] = mac
+            for candidate_alias in _document_aliases(item):
+                known_macs[candidate_alias] = mac
             current = known_aliases.get(mac)
             if current is None:
                 known_aliases[mac] = alias
@@ -250,8 +464,24 @@ class InventoryCollector:
             known_aliases=known_aliases,
             known_macs=known_macs,
             work_aliases=work_aliases,
+            recover=mode == "disconnected",
             collect_gpu=collect_gpu,
         )
+        fresh_nodes = list(document.get("nodes") or [])
+        checked = len(fresh_nodes)
+        recovered = sum(not _disconnected(node) for node in fresh_nodes)
+        if mode != "all":
+            document["nodes"] = _merge_refreshed_nodes(configured, old_nodes, fresh_nodes)
+        if not collect_gpu and self._nvitop is not None:
+            for node in document.get("nodes", []):
+                alias = str(node.get("alias") or "")
+                if not alias or not node.get("reachable") or node.get("stale"):
+                    continue
+                cached = self._nvitop.cached(alias, local=_is_local_node_document(node))
+                if cached is not None:
+                    _apply_nvml_gpu_inventory(
+                        node, cached, idle_max_memory_mib=self.settings.gpu_idle_max_memory_mib,
+                    )
         self.db.sync_nodes(document.get("nodes", []))
         records = self.db.list_environments()
         nodes = self._attach_paths(
@@ -269,7 +499,7 @@ class InventoryCollector:
         saved = self.db.save_snapshot(payload)
         self.db.add_audit(
             actor,
-            "inventory.refresh",
+            "inventory.recheck_disconnected" if mode == "disconnected" else "inventory.refresh",
             "cluster",
             {
                 "snapshot_id": saved["snapshot_id"],
@@ -278,7 +508,8 @@ class InventoryCollector:
                 "collect_gpu": collect_gpu,
             },
         )
-        return {"snapshot_id": saved["snapshot_id"], "inserted": saved["inserted"]}
+        return {"snapshot_id": saved["snapshot_id"], "inserted": saved["inserted"],
+                "checked": checked, "recovered": recovered}
 
     def _attach_paths(
         self, nodes: Sequence[Mapping[str, Any]]
@@ -298,6 +529,49 @@ class InventoryCollector:
                     node.pop(f"{kind}_path_registered_at", None)
             attached.append(node)
         return attached
+
+    async def sync_gpu_from_nvitop(
+        self, alias: str, payload: Mapping[str, Any], actor: str = "nvitop",
+    ) -> Optional[Dict[str, Any]]:
+        latest = self.db.latest_snapshot()
+        if latest is None:
+            return None
+        candidate = next(
+            (node for node in (latest.get("nodes") or []) if str(node.get("alias") or "") == alias),
+            None,
+        )
+        if candidate is None or not _needs_nvml_gpu_backfill(candidate, payload):
+            return None
+        lock = self._get_lock()
+        if lock.locked():
+            return None
+        async with lock:
+            latest = self.db.latest_snapshot()
+            if latest is None:
+                return None
+            nodes = [dict(node) for node in (latest.get("nodes") or [])]
+            target = next((node for node in nodes if str(node.get("alias") or "") == alias), None)
+            if target is None or not _apply_nvml_gpu_inventory(
+                target, payload, idle_max_memory_mib=self.settings.gpu_idle_max_memory_mib,
+            ):
+                return None
+            self.db.sync_nodes(nodes)
+            records = self.db.list_environments()
+            snapshot_payload = dict(latest)
+            snapshot_payload.pop("snapshot_id", None)
+            snapshot_payload["generated_at"] = now_kst_iso()
+            snapshot_payload["nodes"] = self._attach_paths(attach_environment_records(nodes, records))
+            snapshot_payload["environment_records"] = records
+            snapshot_payload["allocations"] = self.db.list_allocations()
+            snapshot_payload["policy"] = load_policy(self.settings)
+            saved = self.db.save_snapshot(snapshot_payload)
+            self.db.add_audit(
+                actor,
+                "inventory.gpu_backfill",
+                alias,
+                {"snapshot_id": saved["snapshot_id"], "gpu_count": target["hardware"]["gpu"]["count"]},
+            )
+            return {"snapshot_id": saved["snapshot_id"], "inserted": saved["inserted"]}
 
     def publish_environment(self, alias: str, actor: str = "skill") -> Dict[str, Any]:
         latest = self.db.latest_snapshot()
@@ -400,7 +674,7 @@ class InventoryCollector:
                 if lock.locked():
                     continue
                 async with lock:
-                    await self.refresh(actor="scheduler", collect_gpu=False)
+                    await self.refresh(actor="scheduler", mode="online", collect_gpu=False)
                     self.db.reclaim_history_space()
             except Exception:
                 logger.exception("资源采集失败，本轮未生成新快照")
@@ -414,7 +688,7 @@ class InventoryCollector:
                 await asyncio.sleep(delay)
             try:
                 async with self._get_lock():
-                    await self.refresh(actor="gpu-scheduler", collect_gpu=True)
+                    await self.refresh(actor="gpu-scheduler", mode="online", collect_gpu=True)
             except Exception:
                 logger.exception("GPU 完整采集失败，本轮未生成新快照")
 

@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+
 import type { SeriesSample } from "../types";
 
 type SparkField = "utilization_percent" | "memory_used_mib";
@@ -10,7 +12,6 @@ interface SparklineProps {
   label: string;
   suffix?: string;
   valueScale?: number;
-  digits?: number;
   windowMs?: number;
 }
 
@@ -42,9 +43,34 @@ export function Sparkline({
   label,
   suffix,
   valueScale = 1,
-  digits = 1,
   windowMs = 5 * 60 * 1000,
 }: SparklineProps) {
+  const chartRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ width: 360, height: 92 });
+
+  useEffect(() => {
+    const element = chartRef.current;
+    if (element === null) {
+      return;
+    }
+    const update = () => {
+      const width = Math.round(element.clientWidth);
+      const height = Math.round(element.clientHeight);
+      if (width <= 0 || height <= 0) {
+        return;
+      }
+      setSize((current) =>
+        current.width === width && current.height === height
+          ? current
+          : { width, height },
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
   const timed = samples
     .filter((sample) => sample.gpu_index === gpuIndex)
     .map((sample) => ({ sample, time: Date.parse(sample.generated_at) }))
@@ -55,30 +81,39 @@ export function Sparkline({
     .filter((item) => latestTime - item.time <= windowMs)
     .sort((left, right) => left.time - right.time);
   const points = visible.map((item) => fieldValue(item.sample, field));
+
   if (points.length === 0) {
     return (
       <div className="sparkline">
-        <span className="muted">{label}: 暂无样本</span>
+        <div className="sparkline-header">
+          <span>{label}</span>
+        </div>
+        <div className="sparkline-chart" ref={chartRef}>
+          <span className="muted">暂无样本</span>
+        </div>
       </div>
     );
   }
 
+  const width = size.width;
+  const height = size.height;
   const ceiling = Math.max(max ?? Math.max(...points, 1), 1);
-  const width = 360;
-  const height = 92;
-  const left = 64;
-  const right = 352;
+  const left = 40;
+  const right = Math.max(left + 40, width - 2);
   const top = 10;
-  const bottom = 78;
+  const bottom = Math.max(top + 24, height - 2);
   const plotWidth = right - left;
-  const barWidth = Math.max(2, Math.min(6, plotWidth / 60));
+  const barWidth = Math.max(2, Math.min(8, plotWidth / 60));
   const yFor = (value: number) =>
     bottom - (Math.min(Math.max(value, 0), ceiling) / ceiling) * (bottom - top);
+  // 最新样本固定在右边界，旧样本向左展开，断连恢复后仍从右侧进入。
   const xFor = (time: number) =>
-    right - barWidth / 2 - ((latestTime - time) / windowMs) * (plotWidth - barWidth);
+    right -
+    barWidth / 2 -
+    ((latestTime - time) / Math.max(windowMs, 1)) * (plotWidth - barWidth);
   const latest = points[points.length - 1];
   const tone = toneFor(latest / ceiling);
-  const format = (value: number) => (value * valueScale).toFixed(digits);
+  const format = (value: number) => String(Math.round(value * valueScale));
   const ticks = [ceiling, ceiling / 2, 0];
   const tickYs = [top, (top + bottom) / 2, bottom];
 
@@ -91,40 +126,50 @@ export function Sparkline({
           {suffix ?? ""}
         </strong>
       </div>
-      <svg viewBox={`0 0 ${width} ${height}`}>
-        {ticks.map((tick, index) => (
-          <g key={index}>
-            <line
-              x1={left}
-              y1={tickYs[index]}
-              x2={right}
-              y2={tickYs[index]}
-              className="sparkline-grid"
-            />
-            <text x={left - 6} y={tickYs[index] + 3} textAnchor="end" className="sparkline-tick">
-              {format(tick)}
-              {suffix ?? ""}
-            </text>
-          </g>
-        ))}
-        {visible.map((item, index) => {
-          const value = Math.min(Math.max(fieldValue(item.sample, field), 0), ceiling);
-          const y = yFor(value);
-          const height = Math.max(bottom - y, 2);
-          const x = xFor(item.time);
-          return (
-            <rect
-              key={`${item.time}-${index}`}
-              x={(x - barWidth / 2).toFixed(1)}
-              y={(bottom - height).toFixed(1)}
-              width={barWidth.toFixed(1)}
-              height={height.toFixed(1)}
-              rx={1}
-              className={`sparkline-bar ${toneFor(value / ceiling)}`}
-            />
-          );
-        })}
-      </svg>
+      <div className="sparkline-chart" ref={chartRef}>
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none">
+          {ticks.map((tick, index) => (
+            <g key={index}>
+              <line
+                x1={left}
+                y1={tickYs[index]}
+                x2={right}
+                y2={tickYs[index]}
+                className="sparkline-grid"
+              />
+              <text
+                x={left - 4}
+                y={tickYs[index] + (index === ticks.length - 1 ? -3 : 3)}
+                textAnchor="end"
+                className="sparkline-tick"
+              >
+                {format(tick)}
+                {suffix ?? ""}
+              </text>
+            </g>
+          ))}
+          {visible.map((item, index) => {
+            const value = Math.min(
+              Math.max(fieldValue(item.sample, field), 0),
+              ceiling,
+            );
+            const y = yFor(value);
+            const barHeight = Math.max(bottom - y, 2);
+            const x = xFor(item.time);
+            return (
+              <rect
+                key={`${item.time}-${index}`}
+                x={(x - barWidth / 2).toFixed(1)}
+                y={(bottom - barHeight).toFixed(1)}
+                width={barWidth.toFixed(1)}
+                height={barHeight.toFixed(1)}
+                rx={1}
+                className={`sparkline-bar ${toneFor(value / ceiling)}`}
+              />
+            );
+          })}
+        </svg>
+      </div>
     </div>
   );
 }

@@ -35,6 +35,11 @@ async def refresh_inventory(request: Request) -> Dict[str, Any]:
     return request.app.state.collector.start_refresh(actor="anonymous")
 
 
+@router.post("/inventory/recheck-disconnected")
+async def recheck_disconnected(request: Request) -> Dict[str, Any]:
+    return request.app.state.collector.start_refresh(actor="anonymous", disconnected_only=True)
+
+
 @router.get("/jobs/{job_id}")
 def job_status(job_id: str, request: Request) -> Dict[str, Any]:
     job = request.app.state.collector.job(job_id)

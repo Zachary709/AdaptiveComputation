@@ -29,6 +29,9 @@ export function shortNodeName(alias: string | null | undefined): string {
   if (!alias) {
     return "-";
   }
+  if (alias === "local-device") {
+    return "6011";
+  }
   const matched = alias.match(/^lab-(\d+)(?:-|$)/);
   return matched ? matched[1] : alias;
 }

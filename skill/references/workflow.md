@@ -70,9 +70,18 @@ the first review of a placement.
 ```bash
 "$SKILL_DIR/scripts/adaptive-runner" plans list
 "$SKILL_DIR/scripts/adaptive-runner" plans show --id ID
-"$SKILL_DIR/scripts/adaptive-runner" submit .adaptive-computation/tasks.json \
-  --dry-run --json
+"$SKILL_DIR/scripts/adaptive-runner" --server "$ADAPTIVE_SERVER" \
+  submit .adaptive-computation/tasks.json --plan-id ID --dry-run --json
 ```
+
+`submit --dry-run` reads the selected plan's current registered devices and
+checks the entire device set, querying GPU state only on those nodes. An
+explicit `--plan-id` overrides the cached id and never falls back to a different
+plan. Without it, selection considers the cached id, then registered plans in
+ascending device count. The preview neither claims nor releases a plan,
+performs no workload SSH work, and leaves the execution cache unchanged. Its
+separate `*.preview.json` records `preview_plan_id` with no `server_plan_id`;
+old plan files never replace the current registered device list.
 
 An executable plan must come from the service. `submit` claims a registered
 plan and rebuilds the execution plan from its devices. `run` refuses a plan
@@ -93,9 +102,8 @@ below is an offline review tool, and its output is never executed.
 `plan` records the snapshot id and generation time. GPU placement reads each
 GPU's `idle` or `occupied` state from the service; the service calls a GPU idle
 only when every available sample in the last 30 seconds stayed at or below
-1 GiB of used memory. NVML v2 used memory excludes memory reserved by the
-driver. The service host takes a fresh sample only if its resident cache is
-empty.
+1 GiB of used memory. For the service host, it uses resident NVML samples and
+excludes reserved driver memory. It samples when the cache is empty.
 Planning fails when that state is unavailable. Use
 `--gpu-state snapshot` only for offline review. `run` rechecks the
 same service state and verifies that each planned node and GPU is still

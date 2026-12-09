@@ -328,10 +328,13 @@ tbody tr.selected {
 }
 
 .sparkline {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
   background: var(--panel-alt);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 10px 12px;
+  padding: 10px 6px;
 }
 
 .sparkline-header {
@@ -342,9 +345,15 @@ tbody tr.selected {
   margin-bottom: 6px;
 }
 
-.sparkline svg {
+.sparkline-chart {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.sparkline-chart svg {
+  display: block;
   width: 100%;
-  height: 92px;
+  height: 100%;
 }
 
 .sparkline-grid {
@@ -355,7 +364,7 @@ tbody tr.selected {
 
 .sparkline-tick {
   fill: var(--muted);
-  font-size: 10px;
+  font-size: 9px;
 }
 
 .sparkline-path {
@@ -478,6 +487,16 @@ tbody tr.selected {
   border-radius: 10px;
 }
 
+.device-recheck {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 .device-chip {
   display: inline-flex;
   align-items: center;
@@ -526,6 +545,8 @@ tbody tr.selected {
 }
 
 .device-box {
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 12px;
@@ -546,14 +567,16 @@ tbody tr.selected {
 }
 
 .gpu-grid {
-  display: grid;
-  grid-template-columns: 1fr;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   gap: 10px;
 }
 
 .gpu-charts {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: 150px;
   gap: 10px;
 }
 
@@ -566,7 +589,19 @@ tbody tr.selected {
 }
 
 .gpu-card.error {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
   border-color: var(--bad);
+  min-height: 0;
+}
+
+.gpu-card.error > .muted {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
 }
 
 .gpu-card-head {
@@ -590,6 +625,24 @@ tbody tr.selected {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.gpu-card-meta .temp-good,
+.gpu-card-meta .temp-warn,
+.gpu-card-meta .temp-bad {
+  font-weight: 600;
+}
+
+.gpu-card-meta .temp-good {
+  color: var(--good);
+}
+
+.gpu-card-meta .temp-warn {
+  color: var(--warn);
+}
+
+.gpu-card-meta .temp-bad {
+  color: var(--bad);
 }
 
 .gpu-users {

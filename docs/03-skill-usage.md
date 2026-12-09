@@ -118,9 +118,15 @@ mkdir -p .adaptive-computation
 ```bash
 "$SKILL_DIR/scripts/adaptive-runner" plans list
 "$SKILL_DIR/scripts/adaptive-runner" plans show --id ID
-"$SKILL_DIR/scripts/adaptive-runner" submit .adaptive-computation/tasks.json \
-  --server "$ADAPTIVE_SERVER" --dry-run --json
+"$SKILL_DIR/scripts/adaptive-runner" --server "$ADAPTIVE_SERVER" \
+  submit .adaptive-computation/tasks.json --plan-id ID --dry-run --json
 ```
+
+预览读取指定计划的当前设备列表，检查全部设备，仅向这些设备所在节点查询 GPU 状态。
+`--plan-id` 优先于缓存，指定计划不可行时直接报告，不尝试其他计划。未指定时先尝试
+缓存的计划编号，再按设备数从少到多选择登记计划。预览不认领或释放计划，不执行工作
+负载 SSH 操作，不更新执行缓存；独立的 `*.preview.json` 记录 `preview_plan_id`，
+不携带 `server_plan_id`。已有计划文件不会替代服务中的当前设备列表。
 
 本地 `plan` 命令只用于服务不可达时的离线评审，其输出不能被 `run` 执行。
 

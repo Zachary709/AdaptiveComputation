@@ -11,6 +11,22 @@ import threading
 import time
 
 
+_LAUNCHER_SOURCE = """
+import base64
+import json
+import os
+import subprocess
+import sys
+
+request = json.load(sys.stdin)
+content = request.get("stdin")
+result = subprocess.run(request["argv"], input=base64.b64decode(content, validate=True) if content is not None else None)
+if result.returncode < 0:
+    os.kill(os.getpid(), -result.returncode)
+raise SystemExit(result.returncode)
+"""
+
+
 def _enable_reaper() -> None:
     if sys.platform == "linux":
         libc = ctypes.CDLL(None, use_errno=True)
@@ -30,7 +46,24 @@ def _reap() -> None:
             return
 
 
+def _check_groups(groups: list) -> None:
+    active = []
+    for value in groups:
+        group = int(value)
+        if group <= 1:
+            raise ValueError("采集进程组标识无效")
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            continue
+        active.append(group)
+    print(json.dumps({"cleaned": not active, "groups": active}), flush=True)
+
+
 def main() -> None:
+    if sys.argv[1:2] == ["--check"]:
+        _check_groups(sys.argv[2:])
+        return
     _enable_reaper()
     print(json.dumps({"ready": True}), flush=True)
     line = sys.stdin.buffer.readline()
@@ -43,9 +76,10 @@ def main() -> None:
     timeout = float(request["timeout"])
     if timeout <= 0:
         raise ValueError("采集超时必须大于零")
-    data = base64.b64decode(request["stdin"], validate=True) if request.get("stdin") is not None else None
     cancelled = threading.Event()
     finished = threading.Event()
+    permission = threading.Event()
+    granted = threading.Event()
     lock = threading.RLock()
     proc = None
 
@@ -62,39 +96,57 @@ def main() -> None:
             if finished.is_set():
                 return
             cancelled.set()
+            permission.set()
             kill_group()
 
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, cancel)
 
     def watch_connection() -> None:
-        # SSH 关闭标准输入时取消采集；独立超时同时覆盖连接异常中断。
+        # 控制器记录进程组后才允许执行；断连时取消已拥有的进程组。
+        if os.read(sys.stdin.fileno(), 1) != b"G":
+            cancel()
+            return
+        granted.set()
+        permission.set()
         while os.read(sys.stdin.fileno(), 8192):
             pass
         cancel()
 
-    threading.Thread(target=watch_connection, daemon=True).start()
     status = "ok"
+    stdout = stderr = b""
     with lock:
         if cancelled.is_set():
             status = "cancelled"
         else:
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True)
-    stdout = stderr = b""
+            proc = subprocess.Popen(
+                [sys.executable, "-u", "-c", _LAUNCHER_SOURCE],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
     if proc is not None:
+        deadline = time.monotonic() + timeout
         try:
-            stdout, stderr = proc.communicate(data, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            status = "timeout"
-            with lock:
+            print(json.dumps({"started": True, "pgid": proc.pid}), flush=True)
+            threading.Thread(target=watch_connection, daemon=True).start()
+            if not permission.wait(timeout):
+                status = "timeout"
                 kill_group()
-            stdout, stderr = proc.communicate()
+            elif cancelled.is_set() or not granted.is_set():
+                status = "cancelled"
+                kill_group()
+            content = json.dumps(request).encode("utf-8") if status == "ok" else None
+            try:
+                stdout, stderr = proc.communicate(content, timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+                with lock:
+                    kill_group()
+                stdout, stderr = proc.communicate()
         finally:
             with lock:
                 kill_group()
             proc.wait()
-            # 确认该进程组已消失后才能答复控制器，防止下一轮继续产生进程。
             while True:
                 _reap()
                 try:

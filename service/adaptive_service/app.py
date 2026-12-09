@@ -100,7 +100,7 @@ def create_app(
         collector.start_scheduler()
         if auto_refresh_on_start and database.latest_snapshot() is None:
             collector.start_refresh(actor="service", collect_gpu=False)
-        await app.state.nvitop.start(database)
+        await app.state.nvitop.start(database, on_sample=collector.sync_gpu_from_nvitop)
         try:
             yield
         finally:
@@ -115,6 +115,7 @@ def create_app(
     app.state.db = database
     app.state.collector = collector
     app.state.nvitop = NvitopManager(settings.state_dir)
+    collector.attach_nvitop(app.state.nvitop)
     app.state.directories = DirectoryLister(app.state.nvitop)
     app.state.on_shutdown = on_shutdown
 
